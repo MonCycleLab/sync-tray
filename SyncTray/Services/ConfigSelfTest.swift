@@ -197,6 +197,10 @@ enum ConfigSelfTest {
             testDuplicateProfileStartup,
             testDetailLogSnapshotInvalidation,
             testBoundedChangeRetention,
+            testBoundedLogWatcher,
+            testLogWatcherRecovery,
+            testLogWatcherAbortDrain,
+            testLogWatcherCheckpoints,
             testSyncPathKind,
             testRemoteBackendType,
             testSyncProgressAttributes,
@@ -10830,6 +10834,211 @@ enum ConfigSelfTest {
         let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
         let failure = SyncManager.testBoundedChangeRetention(store: store)
         return report(name, slug, failure == nil, failure ?? "")
+    }
+
+    private final class WatcherProbe: LogWatcherDelegate {
+        var batches: [[String]] = []
+        var onBatch: (([String]) -> Void)?
+        var lines: [String] { batches.flatMap { $0 } }
+
+        func logWatcher(_ watcher: LogWatcher, didReceiveNewLines lines: [String]) {
+            batches.append(lines)
+            onBatch?(lines)
+        }
+    }
+
+    private static func testBoundedLogWatcher() -> Bool {
+        let name = "AC-LM8", slug = "bounded-live-log-watcher"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("watch.log")
+        let probe = WatcherProbe()
+        var requests: [(offset: UInt64, length: Int)] = []
+        var cancellations: [Int32] = []
+        let chunk = LogFileReader.chunkSize
+        let watcher = LogWatcher(logPath: file.path, recordRead: { requests.append(($0, $1)) },
+                                 didCancelSource: { cancellations.append($0) })
+        defer {
+            watcher.stopWatching()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        func append(_ bytes: Data) throws {
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: bytes)
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let history = String(repeating: "x", count: chunk) + "\n"
+                + (1...65).map { "old-\($0)\n" }.joined() + "left"
+            try Data(history.utf8).write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            guard probe.lines == (16...65).map({ "old-\($0)" }),
+                  requests.count == 1, requests[0].length == chunk,
+                  watcher.readOffset == UInt64(history.utf8.count) else {
+                return report(name, slug, false, "(fixed startup window, complete rows, or cursor)")
+            }
+
+            let copy = #"{"level":"info","msg":"Copied (new)","object":"café.txt"}"#
+            let deletion = #"{"level":"info","msg":"Deleted","object":"雪.txt"}"#
+            let copyBytes = Data(copy.utf8)
+            let accent = copyBytes.firstIndex(of: 0xC3)!
+            var payload = Data("-right\r\n".utf8)
+            payload.append(Data(repeating: 32, count: chunk - payload.count - accent - 1))
+            payload.append(copyBytes)
+            payload.append(contentsOf: [13, 10, 255, 10, 10])
+            let exact = String(repeating: "z", count: LogFileReader.recordLimit)
+            payload.append(Data((exact + "\n" + exact + "x\n" + deletion + "\nlast").utf8))
+            let eof = UInt64(history.utf8.count + payload.count)
+            var readsAtYield: Int?
+            probe.onBatch = { lines in
+                if lines.contains("left-right") {
+                    DispatchQueue.main.async { readsAtYield = requests.count }
+                }
+            }
+            try append(payload)
+            guard waitForLogFixture({ watcher.readOffset == eof && probe.lines.last == deletion }),
+                  readsAtYield == 2, requests.allSatisfy({ $0.length <= chunk }),
+                  Array(probe.lines.dropFirst(50)) == ["left-right", copy, exact, deletion] else {
+                return report(name, slug, false, "(ordinary yield, UTF-8 split, framing, order, or backlog EOF)")
+            }
+
+            let truncating = try FileHandle(forWritingTo: file)
+            try truncating.truncate(atOffset: 0)
+            try truncating.write(contentsOf: Data("truncated\n".utf8))
+            try truncating.close()
+            guard waitForLogFixture({ probe.lines.last == "truncated" }) else {
+                return report(name, slug, false, "(same-inode truncate or stale partial record)")
+            }
+            // Replace before yielding to the queue, so the old source's cancellation
+            // handler cannot run until the new source has been installed.
+            let moved = directory.appendingPathComponent("old.log")
+            try FileManager.default.moveItem(at: file, to: moved)
+            try Data("skip this history\nunclosed".utf8).write(to: file)
+            watcher.readPendingLines()
+            guard waitForLogFixture({ cancellations.count == 1 }) else {
+                return report(name, slug, false, "(old source cancellation did not run)")
+            }
+            try append(Data(" suffix\nreplacement event\n".utf8))
+            guard waitForLogFixture({ probe.lines.last == "replacement event" }),
+                  Array(probe.lines.suffix(2)) == ["truncated", "replacement event"] else {
+                return report(name, slug, false, "(replacement replayed history or lost its descriptor)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testLogWatcherRecovery() -> Bool {
+        let name = "AC-LM9", slug = "live-log-watcher-recovery"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("watch.log")
+        let probe = WatcherProbe()
+        var requested = 0
+        var shouldThrow = true
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
+            requested += 1
+            if shouldThrow {
+                shouldThrow = false
+                throw CocoaError(.fileReadUnknown)
+            }
+        })
+        defer {
+            watcher.stopWatching()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            let line = Data("recovered\n".utf8)
+            let writer = try FileHandle(forWritingTo: file)
+            try writer.write(contentsOf: line)
+            try writer.close()
+            guard waitForLogFixture({ probe.lines == ["recovered"] }),
+                  requested == 2, watcher.readOffset == UInt64(line.count) else {
+                return report(name, slug, false, "(retry failed to resume from unsuccessful read)")
+            }
+
+            // With no filesystem events, a real active poll must find the append.
+            watcher.setActivelySyncing(true)
+            let next = try FileHandle(forWritingTo: file)
+            try next.seekToEnd()
+            try next.write(contentsOf: Data("polled\n".utf8))
+            try next.close()
+            guard waitForLogFixture({ probe.lines.last == "polled" }) else {
+                return report(name, slug, false, "(active polling fallback)")
+            }
+
+            // Make the path unavailable and enter retry synchronously. Stop that generation
+            // and create a replacement pathname before its retry could run.
+            try FileManager.default.removeItem(at: file)
+            watcher.readPendingLines()
+            watcher.stopWatching()
+            let baseline = requested
+            try Data("stale retry must ignore me\n".utf8).write(to: file)
+            let quietUntil = Date().addingTimeInterval(1.25)
+            while Date() < quietUntil {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            guard requested == baseline, probe.lines == ["recovered", "polled"] else {
+                return report(name, slug, false, "(stopped generation resumed from retry)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func waitForLogFixture(_ predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(6)
+        while !predicate() && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        return predicate()
+    }
+
+    private static func testLogWatcherCheckpoints() -> Bool {
+        let name = "AC-LM11", slug = "live-log-watcher-checkpoints"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "synctray.selftest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return report(name, slug, false) }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
+            let result = try SyncManager.testWatcherCheckpoints(store: store, directory: directory)
+            return report(name, slug, result == nil, result ?? "")
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testLogWatcherAbortDrain() -> Bool {
+        let name = "AC-LM10", slug = "live-log-watcher-abort-drain"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "synctray.selftest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return report(name, slug, false) }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
+            let result = try SyncManager.testWatcherAbortDrain(store: store, directory: directory)
+            return report(name, slug, result == nil, result ?? "")
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
     }
 
     // MARK: - AC-TS10 — a failed mount is classified from its own attempt's log, with its stage

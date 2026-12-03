@@ -18,11 +18,11 @@ final class LogFileReader {
     }
 
     private let handle: FileHandle
-    private let recordRead: (UInt64, Int) -> Void
+    private let recordRead: (UInt64, Int) throws -> Void
     private let diagnostics = Diagnostics()
     var descriptor: Int32 { handle.fileDescriptor }
 
-    init(path: String, recordRead: @escaping (UInt64, Int) -> Void = { _, _ in }) throws {
+    init(path: String, recordRead: @escaping (UInt64, Int) throws -> Void = { _, _ in }) throws {
         handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
         self.recordRead = recordRead
         _ = try snapshot()
@@ -43,7 +43,7 @@ final class LogFileReader {
 
     func read(at offset: UInt64, count: Int) throws -> Data {
         precondition(count > 0 && count <= Self.chunkSize)
-        recordRead(offset, count)
+        try recordRead(offset, count)
         try handle.seek(toOffset: offset)
         guard let bytes = try handle.read(upToCount: count), bytes.count == count else {
             throw CocoaError(.fileReadUnknown)
@@ -187,7 +187,7 @@ final class DetailLogMonitor {
     private let isRunning: () -> Bool
     private let deliver: ([String], Completion?) -> Void
     private let didPreview: (() -> Void)?
-    private let recordRead: (UInt64, Int) -> Void
+    private let recordRead: (UInt64, Int) throws -> Void
     private let observeFileEvents: Bool
     private var reader: LogFileReader?
     private var identity: LogFileReader.Snapshot?
@@ -206,7 +206,7 @@ final class DetailLogMonitor {
 
     init(
         path: String, isRunning: @escaping () -> Bool, observeFileEvents: Bool = true,
-        didPreview: (() -> Void)? = nil, recordRead: @escaping (UInt64, Int) -> Void = { _, _ in },
+        didPreview: (() -> Void)? = nil, recordRead: @escaping (UInt64, Int) throws -> Void = { _, _ in },
         deliver: @escaping ([String], Completion?) -> Void
     ) {
         self.path = path

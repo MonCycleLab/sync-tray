@@ -595,6 +595,103 @@ final class SyncManager: ObservableObject {
         notificationService = notifications
     }
 
+    static func testWatcherCheckpoints(store: ProfileStore, directory: URL) throws -> String? {
+        let manager = SyncManager(testingWith: store, notifications: NotificationService(testSubmit: { _ in }))
+        let profile = SyncProfile(name: "Checkpoint fixture", localSyncPath: directory.path, isMuted: true)
+        store.profiles = [profile]
+        let file = directory.appendingPathComponent("checkpoints.log")
+        try Data().write(to: file)
+        var largestRequest = 0
+        let watcher = LogWatcher(logPath: file.path, recordRead: { _, size in
+            largestRequest = max(largestRequest, size)
+        })
+        watcher.delegate = manager
+        watcher.startWatching()
+        manager.logWatchers[profile.id] = watcher
+        defer {
+            watcher.stopWatching()
+            manager.logWatchers[profile.id] = nil
+        }
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+
+        let record = #"{"level":"info","msg":"Copied (new)","object":"ordinary.txt"}"# + "\n"
+        var previous = 0
+        for (expected, checkpoint) in [(10_000, "checkpoint-010000.txt"), (100_000, "checkpoint-100000.txt")] {
+            let opening = String(repeating: record, count: expected - previous - 1)
+            let final = record.replacingOccurrences(of: "ordinary.txt", with: checkpoint)
+            try writer.write(contentsOf: Data((opening + final).utf8))
+            let eof = try writer.offset()
+            let deadline = Date().addingTimeInterval(30)
+            while watcher.readOffset < eof && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            guard watcher.readOffset == eof, manager.currentSyncChangeCounts[profile.id] == expected,
+                  manager.recentChanges.first?.path == checkpoint,
+                  largestRequest == LogFileReader.chunkSize else {
+                return "incorrect cursor or accepted count at \(checkpoint): offset \(watcher.readOffset)/\(eof), count \(manager.currentSyncChangeCounts[profile.id] ?? 0)"
+            }
+            print("AC-LM11 \(checkpoint) accepted \(expected) records and drained EOF at byte \(eof)")
+            previous = expected
+        }
+        return nil
+    }
+
+    static func testWatcherAbortDrain(store: ProfileStore, directory: URL) throws -> String? {
+        var alerts: [String] = []
+        let notifications = NotificationService(testSubmit: { alerts.append($0.content.body) })
+        let manager = SyncManager(testingWith: store, notifications: notifications)
+        let profile = SyncProfile(name: "Abort fixture", localSyncPath: directory.path)
+        let id = profile.id
+        store.profiles = [profile]
+        let file = directory.appendingPathComponent("abort.log")
+        try Data().write(to: file)
+        var suppressionDuringRead: [Bool] = []
+        let watcher = LogWatcher(logPath: file.path, recordRead: { _, _ in
+            suppressionDuringRead.append(manager.isAborting(for: id))
+        })
+        watcher.delegate = manager
+        watcher.startWatching()
+        manager.logWatchers[id] = watcher
+        defer {
+            watcher.stopWatching()
+            manager.logWatchers[id] = nil
+        }
+
+        let failure = "2026-12-02 12:00:00 - Bisync failed with exit code 1\n"
+        let filler = String(repeating: String(repeating: "x", count: 4095) + "\n", count: 57)
+        let oldRun = Data((filler + failure).utf8)
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        try writer.write(contentsOf: oldRun)
+        manager.abortingProfiles.insert(id)
+        manager.profileStates[id] = .syncing
+        let start = ProcessInfo.processInfo.systemUptime
+        manager.finishAbort(for: profile, outcome: "self-test")
+        let abortMilliseconds = (ProcessInfo.processInfo.systemUptime - start) * 1000
+        guard watcher.readOffset == UInt64(oldRun.count), suppressionDuringRead.count == 4,
+              suppressionDuringRead.allSatisfy({ $0 }), alerts.isEmpty,
+              manager.profileErrors[id] == nil, manager.profileStates[id] == .idle,
+              !manager.isAborting(for: id) else { return "abort did not consume four batches under suppression" }
+        print("AC-LM10 synchronous finishAbort drained \(oldRun.count) bytes in \(Int(abortMilliseconds)) ms")
+
+        // A live ownership token distinguishes the next start from a trailing marker
+        // without writing lock files or launching rclone in the test.
+        guard case .granted(let token) = manager.exclusiveRunRegistry.begin(
+            profileId: id, source: .unlockAndResync, runLock: .none, sessionLock: .none,
+            isAlive: { _ in false }, now: Date(), placeholder: "self-test"
+        ) else {
+            return "could not mark fixture's new run live"
+        }
+        defer { manager.exclusiveRunRegistry.end(token) }
+        let newRun = Data(("2026-12-02 12:01:00 - Starting bisync\n" + failure).utf8)
+        try writer.write(contentsOf: newRun)
+        watcher.readPendingLines()
+        guard watcher.readOffset == UInt64(oldRun.count + newRun.count), alerts.count == 1,
+              case .error = manager.profileStates[id] else { return "new run did not report its own failure exactly once" }
+        return nil
+    }
+
     static func testBoundedChangeRetention(store: ProfileStore) -> String? {
         var notices: [(title: String, body: String, path: String?, profileId: String?)] = []
         let notifications = NotificationService(testSubmit: { request in
