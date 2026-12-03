@@ -190,6 +190,7 @@ enum ConfigSelfTest {
             testTelemetryErrorCategories,
             testMountErrorCategories,
             testMountFailureLogAndWiring,
+            testBoundedLogReads,
             testSyncPathKind,
             testRemoteBackendType,
             testSyncProgressAttributes,
@@ -10430,6 +10431,141 @@ enum ConfigSelfTest {
             return report(name, slug, false, "(mount.failure_stage values changed)")
         }
         return report(name, slug, true)
+    }
+
+    private static func testBoundedLogReads() -> Bool {
+        let name = "AC-LM1", slug = "bounded-log-file-reads"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("profile.log")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var readBytes = 0
+            var largestRead = 0
+            let record: (UInt64, Int) -> Void = { _, count in
+                readBytes += count
+                largestRead = max(largestRead, count)
+            }
+
+            let start = "2026-12-02 12:00:00 - Starting bisync"
+            let failure = "2026-12-02 12:00:01 - Bisync failed with exit code 1"
+            let success = "2026-12-02 12:00:02 - Bisync completed successfully"
+            let error = #"{"level":"error","msg":"Fixture error"}"#
+            let interrupted = #"{"level":"notice","msg":"interrupted"}"#
+            let critical = #"{"level":"error","msg":"must run --resync"}"#
+            let other = #"{"level":"error","msg":"Different error"}"#
+            let mount = "2026-12-02 12:00:03 - Starting mount"
+            let preflight = "Error: VFS cache directory not writable: /Volumes/Cache - refusing to mount uncached"
+            let ordinaryFixtures: [([String], Bool)] = [
+                ([start, error, failure, success], false),
+                ([], false),
+                ([start, error], false),
+                ([start, error, failure], false),
+                ([error, failure], false),
+                ([start, interrupted, failure], false),
+                ([start, critical, error, error, failure], false),
+                ([start, critical, other, error, failure], false),
+                ([mount, critical, failure, mount], true),
+                ([mount, preflight], true),
+            ]
+            for (lines, isMount) in ordinaryFixtures {
+                let content = lines.joined(separator: "\r\n")
+                try Data(content.utf8).write(to: file)
+                let expected = SyncManager.lastErrorInLog(content, mountRun: isMount)
+                guard SyncManager.readLastError(fromLogAt: file.path, mountRun: isMount, recordRead: record) == expected else {
+                    return report(name, slug, false, "(file and string readers disagree: \(lines))")
+                }
+            }
+            guard SyncManager.readLastError(fromLogAt: directory.path) == nil,
+                  SyncManager.readLastError(fromLogAt: directory.appendingPathComponent("missing").path) == nil else {
+                return report(name, slug, false, "(unreadable and missing paths)")
+            }
+
+            let padding = String(repeating: String(repeating: "x", count: 4095) + "\n", count: 4352)
+            try Data((padding + start + "\n" + error + "\n" + padding + failure).utf8).write(to: file)
+            readBytes = 0
+            guard SyncManager.readLastError(fromLogAt: file.path, recordRead: record) == "Fixture error",
+                  readBytes > 16 * 1024 * 1024, readBytes < 18 * 1024 * 1024 else {
+                return report(name, slug, false, "(lookup must cross 16 MiB and stop at the start marker)")
+            }
+            try Data(padding.utf8).write(to: file)
+            readBytes = 0
+            guard SyncManager.readLastError(fromLogAt: file.path, recordRead: record) == nil,
+                  readBytes == padding.utf8.count, largestRead <= LogFileReader.chunkSize else {
+                return report(name, slug, false, "(no-marker lookup or read bound)")
+            }
+
+            let numbered = (1...120).map { "row \($0)" }
+            try Data((numbered.joined(separator: "\n") + "\nunfinished").utf8).write(to: file)
+            var reader = try LogFileReader(path: file.path, recordRead: record)
+            var snapshot = try reader.snapshot()
+            var preview = try reader.preview(at: snapshot)
+            guard preview.lines == Array(numbered.suffix(100)), preview.cursor == snapshot.size - 10 else {
+                return report(name, slug, false, "(preview row order and unfinished suffix)")
+            }
+
+            let row = String(repeating: "x", count: 32767) + "\n"
+            let boundedRows = String(repeating: row, count: 31) + String(repeating: "y", count: 32766) + "\n"
+            let prefix = String(repeating: "old\n", count: 120)
+            for (boundary, expectedCount) in [("\n", 32), ("x", 31)] {
+                try Data((prefix + boundary + boundedRows).utf8).write(to: file, options: .atomic)
+                reader = try LogFileReader(path: file.path, recordRead: record)
+                snapshot = try reader.snapshot()
+                readBytes = 0
+                preview = try reader.preview(at: snapshot)
+                guard preview.lines.count == expectedCount, preview.cursor == snapshot.size,
+                      readBytes == LogFileReader.recordLimit else {
+                    return report(name, slug, false, "(bounded preview with boundary byte \(boundary.debugDescription))")
+                }
+            }
+
+            let partial = #"{"level":"info","object":"café.txt","msg":"Copied (new)"}"#
+            let deletion = #"{"level":"info","object":"雪.txt","msg":"Deleted"}"#
+            for split in 0...partial.utf8.count {
+                let first = Data(partial.utf8.prefix(split))
+                try first.write(to: file, options: .atomic)
+                reader = try LogFileReader(path: file.path)
+                preview = try reader.preview(at: reader.snapshot())
+                guard preview.lines.isEmpty, preview.cursor == 0, !preview.skipsFragment else {
+                    return report(name, slug, false, "(short no-LF preview)")
+                }
+                let writer = try FileHandle(forWritingTo: file)
+                try writer.seekToEnd()
+                try writer.write(contentsOf: Data(partial.utf8.dropFirst(split)) + Data(("\r\n" + deletion).utf8))
+                try writer.close()
+                var framer = reader.makeFramer(skipsFragment: preview.skipsFragment)
+                var emitted: [String] = []
+                if split > 0 { framer.consume(try reader.read(at: preview.cursor, count: split)) { emitted.append($0) } }
+                let appended = Int(try reader.snapshot().size) - split
+                framer.consume(try reader.read(at: UInt64(split), count: appended)) { emitted.append($0) }
+                guard emitted == [partial + "\r"], framer.take() == deletion, framer.take() == "" else {
+                    return report(name, slug, false, "(UTF-8 split, CRLF, or terminal suffix at byte \(split))")
+                }
+            }
+
+            let cap = LogFileReader.recordLimit
+            var boundaryBytes = Data(repeating: 120, count: cap)
+            boundaryBytes.append(10)
+            boundaryBytes.append(Data(repeating: 120, count: cap + 1))
+            boundaryBytes.append(contentsOf: [10, 255, 10, 10])
+            boundaryBytes.append(Data((partial + "\n" + deletion + "\n").utf8))
+            try boundaryBytes.write(to: file, options: .atomic)
+            reader = try LogFileReader(path: file.path)
+            var framer = reader.makeFramer(skipsFragment: false)
+            var emitted: [String] = []
+            for offset in stride(from: 0, to: boundaryBytes.count, by: LogFileReader.chunkSize) {
+                framer.consume(try reader.read(at: UInt64(offset), count: min(LogFileReader.chunkSize, boundaryBytes.count - offset))) {
+                    if !$0.isEmpty { emitted.append($0) }
+                }
+            }
+            guard emitted.map({ $0.utf8.count }) == [cap, partial.utf8.count, deletion.utf8.count],
+                  Array(emitted.dropFirst()) == [partial, deletion] else {
+                return report(name, slug, false, "(exact-cap, malformed, and oversized recovery)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
     }
 
     // MARK: - AC-TS10 — a failed mount is classified from its own attempt's log, with its stage

@@ -473,6 +473,9 @@ final class SyncManager: ObservableObject {
     private var monitoringExternalSyncs: Set<UUID> = []
 
     /// Timers polling for sync completion
+    private var syncRunGenerations: [UUID: UUID] = [:]
+    private var externalCompletions: [UUID: ExternalCompletion] = [:]
+    private var externalLookupPaths: [UUID: String] = [:]
     private var syncCompletionPollers: [UUID: DispatchSourceTimer] = [:]
 
     // MARK: - Auto-Fix Backoff State
@@ -2255,9 +2258,7 @@ final class SyncManager: ObservableObject {
             signalled = true
         }
         // Stop any external-sync completion poller watching this profile.
-        syncCompletionPollers[profile.id]?.cancel()
-        syncCompletionPollers.removeValue(forKey: profile.id)
-        monitoringExternalSyncs.remove(profile.id)
+        advanceSyncRun(for: profile.id)
         // Remove the lock file so the next run isn't blocked by a stale lock.
         try? FileManager.default.removeItem(atPath: profile.lockFilePath)
         return signalled
@@ -2415,8 +2416,7 @@ final class SyncManager: ObservableObject {
         // The startup poller for a run found already in progress would read the aborted
         // run's failure back out of the log and show it as an error; the abort owns the
         // run's ending from here on.
-        syncCompletionPollers[profile.id]?.cancel()
-        syncCompletionPollers.removeValue(forKey: profile.id)
+        advanceSyncRun(for: profile.id)
 
         SyncTraySettings.debugLog("Aborting sync for '\(profile.name)'")
         TelemetryService.shared.recordProfileLifecycleOperation(
@@ -2658,128 +2658,81 @@ final class SyncManager: ObservableObject {
         retryPendingExternalReinstallIfNeeded(for: profileId)
     }
 
-    /// Read the last error message from a log file
-    private func readLastErrorFromLog(_ logPath: String) -> String? {
-        Self.readLastError(fromLogAt: logPath)
-    }
-
-    /// `lastErrorInLog` of the log file at `logPath`; nil when it can't be read. Nonisolated so a
-    /// failed mount can read its profile's log off the main actor.
-    nonisolated static func readLastError(fromLogAt logPath: String, mountRun: Bool = false) -> String? {
-        guard FileManager.default.fileExists(atPath: logPath),
-              let data = FileManager.default.contents(atPath: logPath),
-              let content = String(data: data, encoding: .utf8) else {
+    /// Read the latest run's error from a fixed EOF on a utility queue.
+    nonisolated static func readLastError(
+        fromLogAt logPath: String, mountRun: Bool = false,
+        recordRead: @escaping (UInt64, Int) -> Void = { _, _ in }
+    ) -> String? {
+        do {
+            let reader = try LogFileReader(path: logPath, recordRead: recordRead)
+            var scanner = ErrorLogScanner(mountRun: mountRun)
+            try reader.reverse(reader.snapshot()) { scanner.consume($0) }
+            return scanner.result
+        } catch {
             return nil
         }
-        return lastErrorInLog(content, mountRun: mountRun)
     }
 
-    /// The error a log's latest run failed on, read backwards from its end — the first critical
-    /// error, else the most recent one, cleaned for display (`SyncLogPatterns.cleanErrorMessage`)
-    /// and cut at 300 characters; nil when the latest run succeeded or logged no error. Pure.
-    ///
-    /// A sync run (`mountRun == false`) counts errors only once its "failed with exit code" line
-    /// is found, and stops at the start line of the run that failed.
-    ///
-    /// A mount attempt (`mountRun == true`, `ConfigSelfTest` AC-TS10) stops at its own "Starting
-    /// mount" line whether or not it failed, so an earlier attempt's error — KeepAlive restarts a
-    /// failing mount over and over in the same log — is never reported as this one's. It counts
-    /// errors without waiting for an exit line, which an attempt the app gave up on while rclone
-    /// was still running (attach timeout) doesn't have yet; skips NOTICE lines (rclone's NFS
-    /// server announces itself at NOTICE on every start) and go-nfs's benign exclusive-create
-    /// error; and reports the script's VFS cache preflight refusal, which ends an attempt before
-    /// rclone runs, as the failure.
     nonisolated static func lastErrorInLog(_ content: String, mountRun: Bool = false) -> String? {
-        // Look for error lines in reverse order (most recent first)
-        let lines = content.components(separatedBy: .newlines).reversed()
-        var errorMessages: [String] = []
-        var criticalErrors: [String] = []  // Track critical/actionable errors separately
-        var foundFailedMarker = mountRun
+        var scanner = ErrorLogScanner(mountRun: mountRun)
+        for line in content.components(separatedBy: .newlines).reversed() {
+            if !scanner.consume(line) { break }
+        }
+        return scanner.result
+    }
 
-        for line in lines {
+    private struct ErrorLogScanner {
+        let mountRun: Bool
+        private var foundFailedMarker: Bool
+        private var ordinaryError: String?
+        private(set) var result: String?
+
+        init(mountRun: Bool) {
+            self.mountRun = mountRun
+            foundFailedMarker = mountRun
+        }
+
+        /// Feed newest first. False stops the walk at a decisive marker or error.
+        mutating func consume(_ line: String) -> Bool {
             if mountRun {
-                // The latest attempt's own start: nothing before it is this attempt's.
-                if SyncLogPatterns.isMountStarted(line) {
-                    break
-                }
+                if SyncLogPatterns.isMountStarted(line) { return false }
                 if SyncLogPatterns.isMountCacheUnwritable(line) {
-                    return line.trimmingCharacters(in: .whitespaces)
+                    result = line.trimmingCharacters(in: .whitespaces)
+                    return false
                 }
-                // NOTICE is informational on a mount — rclone's NFS server logs "NFS Server
-                // running at …" on every start. A mount's failures are logged at ERROR/CRITICAL.
-                if line.contains("\"level\":\"notice\"") {
-                    continue
-                }
-            } else if SyncLogPatterns.isSyncStarted(line) && foundFailedMarker {
-                // Stop when we hit a sync start marker (previous run)
-                break
+                if line.contains("\"level\":\"notice\"") { return true }
+            } else if foundFailedMarker && SyncLogPatterns.isSyncStarted(line) {
+                return false
             }
-
-            // If the most recent sync was successful, there's no error to show
             if SyncLogPatterns.isSyncCompleted(line) {
-                return nil
+                result = nil
+                return false
             }
-
-            // Mark that we found the failure point
             if SyncLogPatterns.isSyncFailed(line) {
                 foundFailedMarker = true
-                continue
+                return true
             }
+            guard foundFailedMarker, let raw = SyncLogPatterns.extractErrorMessage(from: line) else { return true }
+            let stripped = SyncLogPatterns.stripANSICodes(raw)
+            guard !SyncLogPatterns.isGenericAbortMessage(stripped),
+                  !SyncLogPatterns.isTransientAllFilesChangedError(stripped),
+                  !(mountRun && SyncLogPatterns.isBenignNFSExclusiveCreateNotice(stripped)) else { return true }
 
-            // Only collect errors after we found the failure marker
-            guard foundFailedMarker else { continue }
-
-            // Extract error message from line (supports CRITICAL and JSON formats)
-            guard let rawMsg = SyncLogPatterns.extractErrorMessage(from: line) else { continue }
-
-            // Clean up ANSI codes
-            var msg = SyncLogPatterns.stripANSICodes(rawMsg)
-
-            // Skip generic abort messages - they don't provide useful info
-            if SyncLogPatterns.isGenericAbortMessage(msg) {
-                continue
+            let message = SyncLogPatterns.cleanErrorMessage(stripped)
+            guard !message.isEmpty else { return true }
+            if SyncLogPatterns.isCriticalError(message) {
+                result = Self.display(message)
+                return false
             }
-
-            // Transient "all files were changed" error should not be shown
-            if SyncLogPatterns.isTransientAllFilesChangedError(msg) {
-                continue
-            }
-
-            // go-nfs logs this at ERROR for every O_EXCL create on a working Stream mount.
-            if mountRun && SyncLogPatterns.isBenignNFSExclusiveCreateNotice(msg) {
-                continue
-            }
-
-            // Clean up error message prefixes
-            msg = SyncLogPatterns.cleanErrorMessage(msg)
-
-            guard !msg.isEmpty else { continue }
-
-            // Track critical/actionable errors separately (they're more useful to show)
-            if SyncLogPatterns.isCriticalError(msg) && !criticalErrors.contains(msg) {
-                criticalErrors.append(msg)
-            } else if !errorMessages.contains(msg) {
-                errorMessages.append(msg)
-            }
-
-            // Stop after finding enough errors
-            if criticalErrors.count >= 1 || errorMessages.count >= 2 {
-                break
-            }
+            if let ordinaryError { return ordinaryError == message }
+            ordinaryError = message
+            result = Self.display(message)
+            return true
         }
 
-        // Prefer critical errors over general errors
-        let bestError = criticalErrors.first ?? errorMessages.first
-
-        if let error = bestError {
-            // Truncate if too long
-            if error.count > 300 {
-                return String(error.prefix(300)) + "..."
-            }
-            return error
+        private static func display(_ error: String) -> String {
+            error.count > 300 ? String(error.prefix(300)) + "..." : error
         }
-
-        return nil
     }
 
     // MARK: - Private Methods
@@ -2824,44 +2777,76 @@ final class SyncManager: ObservableObject {
         updateAggregateState()
     }
 
-    /// Poll until the sync process exits
+    private struct ExternalCompletion: Equatable {
+        let token = UUID()
+        let generation: UUID?
+        let logPath: String
+    }
+
+    /// Poll until the sync process exits.
     private func startPollingForSyncCompletion(profile: SyncProfile, pid: Int32) {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + 3, repeating: 3.0)
 
         let profileId = profile.id
         let lockPath = profile.lockFilePath
+        let completion = ExternalCompletion(generation: syncRunGenerations[profileId], logPath: profile.logPath)
 
         timer.setEventHandler { [weak self] in
-            // Check if process exited or lock file removed
             if kill(pid, 0) != 0 || !FileManager.default.fileExists(atPath: lockPath) {
                 timer.cancel()
-                DispatchQueue.main.async {
-                    self?.handleExternalSyncCompleted(profileId: profileId)
-                }
+                DispatchQueue.main.async { self?.handleExternalSyncCompleted(profileId: profileId, completion: completion) }
             }
         }
 
-        syncCompletionPollers[profile.id] = timer
+        syncCompletionPollers[profileId]?.cancel()
+        syncCompletionPollers[profileId] = timer
+        externalCompletions[profileId] = completion
         timer.resume()
     }
 
-    /// Handle when an externally-monitored sync completes
-    private func handleExternalSyncCompleted(profileId: UUID) {
-        syncCompletionPollers[profileId]?.cancel()
-        syncCompletionPollers.removeValue(forKey: profileId)
+    private func clearExternalCompletion(for profileId: UUID) {
+        syncCompletionPollers.removeValue(forKey: profileId)?.cancel()
+        externalCompletions[profileId] = nil
         monitoringExternalSyncs.remove(profileId)
+    }
 
-        // Determine success/failure from log
-        if let profile = profileStore.profile(for: profileId),
-           let error = readLastErrorFromLog(profile.logPath) {
+    private func advanceSyncRun(for profileId: UUID) {
+        syncRunGenerations[profileId] = UUID()
+        externalLookupPaths[profileId] = nil
+        clearExternalCompletion(for: profileId)
+    }
+
+    private func handleExternalSyncCompleted(profileId: UUID, completion: ExternalCompletion) {
+        guard externalCompletions[profileId] == completion,
+              syncRunGenerations[profileId] == completion.generation,
+              monitoringExternalSyncs.contains(profileId) else { return }
+
+        clearExternalCompletion(for: profileId)
+        externalLookupPaths[profileId] = completion.logPath
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let error = Self.readLastError(fromLogAt: completion.logPath)
+            DispatchQueue.main.async {
+                self?.publishExternalSyncCompletion(error, profileId: profileId, completion: completion)
+            }
+        }
+    }
+
+    private func publishExternalSyncCompletion(_ error: String?, profileId: UUID, completion: ExternalCompletion) {
+        guard syncRunGenerations[profileId] == completion.generation,
+              externalLookupPaths[profileId] == completion.logPath else { return }
+        externalLookupPaths[profileId] = nil
+        guard let profile = profileStore.profile(for: profileId), profile.isEnabled,
+              profile.logPath == completion.logPath, profileStates[profileId] == .syncing,
+              !isAborting(for: profileId) else { return }
+
+        if let error {
             profileStates[profileId] = .error("Sync failed")
             profileErrors[profileId] = error
         } else {
             profileStates[profileId] = .idle
             lastSyncTime = Date()
         }
-
         updateAggregateState()
     }
 
@@ -2967,6 +2952,17 @@ final class SyncManager: ObservableObject {
         let enabledProfiles = (profiles ?? profileStore.profiles).filter { $0.isEnabled }
         let enabledProfileIds = Set(enabledProfiles.map { $0.id })
         let watchedProfileIds = Set(enabledProfiles.filter { $0.syncOnLocalChanges && !$0.isMountMode }.map { $0.id })
+
+        let enabledLogPaths = Dictionary(uniqueKeysWithValues: enabledProfiles.map { ($0.id, $0.logPath) })
+        for (id, completion) in externalCompletions where enabledLogPaths[id] != completion.logPath {
+            advanceSyncRun(for: id)
+        }
+        for (id, path) in externalLookupPaths where enabledLogPaths[id] != path {
+            advanceSyncRun(for: id)
+        }
+        for id in syncRunGenerations.keys where !enabledProfileIds.contains(id) {
+            syncRunGenerations[id] = nil
+        }
 
         // Remove watchers for profiles that are no longer enabled
         // (Don't touch watchers for profiles that are still enabled - avoids interrupting active syncs)
@@ -3095,6 +3091,7 @@ final class SyncManager: ObservableObject {
     }
 
     private func stopWatching(profileId: UUID) {
+        advanceSyncRun(for: profileId)
         logWatchers[profileId]?.stopWatching()
         logWatchers.removeValue(forKey: profileId)
 
@@ -3374,6 +3371,7 @@ final class SyncManager: ObservableObject {
                 break
             }
             // A genuinely new run: whatever an earlier abort left suppressed no longer applies.
+            advanceSyncRun(for: profileId)
             abortSuppressUntil[profileId] = nil
             profileStates[profileId] = .syncing
             profileErrors[profileId] = nil  // Clear previous error on new sync
@@ -3408,6 +3406,7 @@ final class SyncManager: ObservableObject {
             )
 
         case .syncCompleted:
+            advanceSyncRun(for: profileId)
             profileStates[profileId] = .idle
             profileErrors[profileId] = nil  // Clear error on success
             lastSeenErrorMessage[profileId] = nil
@@ -3526,6 +3525,7 @@ final class SyncManager: ObservableObject {
                 }
             }
 
+            advanceSyncRun(for: profileId)
             if let msg = errorToCheck, SyncLogPatterns.isTransientAllFilesChangedError(msg) {
                 // Transient "all files were changed" - just clear state, don't show error
                 profileProgress[profileId] = nil
@@ -3764,6 +3764,7 @@ final class SyncManager: ObservableObject {
             }
 
         case .syncSkipped(let reason):
+            advanceSyncRun(for: profileId)
             // A scheduled run exited early without syncing (remote failed the
             // pre-flight reachability check). "Starting bisync" already set the
             // profile to `.syncing` and opened a telemetry span; close both here
