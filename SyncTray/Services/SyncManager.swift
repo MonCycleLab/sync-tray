@@ -636,10 +636,14 @@ final class SyncManager: ObservableObject {
                 manager.invalidateExternalCompletions(enabledLogPaths: [id: "moved", other.id: other.logPath])
             }),
             // Pause and abort invoke the same ownership transition before any process operations.
-            ("pause ownership", { manager.advanceSyncRun(for: id)
-                manager.profileStates[id] = .paused }),
-            ("abort ownership", { manager.advanceSyncRun(for: id)
-                manager.abortingProfiles.insert(id) }),
+            ("pause ownership", {
+                manager.advanceSyncRun(for: id)
+                manager.profileStates[id] = .paused
+            }),
+            ("abort ownership", {
+                manager.advanceSyncRun(for: id)
+                manager.abortingProfiles.insert(id)
+            }),
         ]
         for (label, transition) in transitions {
             let pending = adopt(first)

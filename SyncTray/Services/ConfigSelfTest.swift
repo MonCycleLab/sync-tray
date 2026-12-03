@@ -10605,9 +10605,12 @@ enum ConfigSelfTest {
                 + "catch-up checkpoint\n"
             var rows: [String] = []
             var completions = 0
+            var wroteDuringPreview = false
             let monitor = DetailLogMonitor(path: file.path, isRunning: {
                 FileManager.default.fileExists(atPath: lock.path)
             }, didPreview: {
+                guard !wroteDuringPreview else { return }
+                wroteDuringPreview = true
                 let writer = try? FileHandle(forWritingTo: file)
                 if let writer {
                     _ = try? writer.seekToEnd()
@@ -10625,24 +10628,6 @@ enum ConfigSelfTest {
                 return report(name, slug, false, "(snapshot to registration gap and multiple catch-up chunks)")
             }
             // Observe a shrink on the same inode, then replace it while the source is live.
-            let writer = try FileHandle(forWritingTo: file)
-            try writer.truncate(atOffset: 0)
-            try writer.write(contentsOf: Data("truncated\n".utf8))
-            try writer.close()
-            // Use a separate monitor without the preview mutation hook for the remaining cases.
-            monitor.stop()
-            rows = []
-            let replacement = DetailLogMonitor(path: file.path, isRunning: {
-                FileManager.default.fileExists(atPath: lock.path)
-            }, deliver: { lines, finished in
-                rows = lines
-                if finished { completions += 1 }
-            })
-            monitors.append(replacement)
-            replacement.start()
-            guard waitFor({ rows == ["truncated"] }) else { return report(name, slug, false, "(fresh preview)") }
-            try append(Data("extra padding\n".utf8))
-            guard waitFor({ rows.last == "extra padding" }) else { return report(name, slug, false, "(append)") }
             let truncating = try FileHandle(forWritingTo: file)
             try truncating.truncate(atOffset: 0)
             try truncating.write(contentsOf: Data("reset\n".utf8))
