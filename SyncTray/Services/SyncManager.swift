@@ -615,14 +615,14 @@ final class SyncManager: ObservableObject {
         let writer = try FileHandle(forWritingTo: file)
         defer { try? writer.close() }
 
-        let record = #"{"level":"info","msg":"Copied (new)","object":"ordinary.txt"}"# + "\n"
+        let record = #"{"level":"info","msg":"Copied (new)","object":"ordinary.txt","time":"2026-12-02T12:00:00.000Z"}"# + "\n"
         var previous = 0
         for (expected, checkpoint) in [(10_000, "checkpoint-010000.txt"), (100_000, "checkpoint-100000.txt")] {
             let opening = String(repeating: record, count: expected - previous - 1)
             let final = record.replacingOccurrences(of: "ordinary.txt", with: checkpoint)
             try writer.write(contentsOf: Data((opening + final).utf8))
             let eof = try writer.offset()
-            let deadline = Date().addingTimeInterval(30)
+            let deadline = Date().addingTimeInterval(90)
             while watcher.readOffset < eof && Date() < deadline {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             }

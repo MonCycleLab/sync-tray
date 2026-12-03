@@ -10882,8 +10882,8 @@ enum ConfigSelfTest {
                 return report(name, slug, false, "(fixed startup window, complete rows, or cursor)")
             }
 
-            let copy = #"{"level":"info","msg":"Copied (new)","object":"café.txt"}"#
-            let deletion = #"{"level":"info","msg":"Deleted","object":"雪.txt"}"#
+            let copy = #"{"level":"info","msg":"Copied (new)","object":"café.txt","time":"2026-12-02T12:00:00.000Z"}"#
+            let deletion = #"{"level":"info","msg":"Deleted","object":"雪.txt","time":"2026-12-02T12:00:00.000Z"}"#
             let copyBytes = Data(copy.utf8)
             let accent = copyBytes.firstIndex(of: 0xC3)!
             var payload = Data("-right\r\n".utf8)
@@ -10904,6 +10904,14 @@ enum ConfigSelfTest {
                   readsAtYield == 2, requests.allSatisfy({ $0.length <= chunk }),
                   Array(probe.lines.dropFirst(50)) == ["left-right", copy, exact, deletion] else {
                 return report(name, slug, false, "(ordinary yield, UTF-8 split, framing, order, or backlog EOF)")
+            }
+
+            let parser = LogParser()
+            guard case .fileChange(let copied)? = parser.parse(line: probe.lines[51])?.type,
+                  case .fileChange(let deleted)? = parser.parse(line: probe.lines[53])?.type,
+                  copied.path == "café.txt", copied.operation == .copied,
+                  deleted.path == "雪.txt", deleted.operation == .deleted else {
+                return report(name, slug, false, "(non-ASCII change records did not parse)")
             }
 
             let truncating = try FileHandle(forWritingTo: file)
