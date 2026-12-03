@@ -177,11 +177,17 @@ final class LogFileReader {
 #if os(macOS)
 /// Owns the detail panel's preview, descriptor and catch-up on one utility queue.
 final class DetailLogMonitor {
+    enum Completion: Equatable {
+        case drained
+        case readFailed
+    }
+
     private let queue = DispatchQueue(label: "SyncTray.detailLog", qos: .utility)
     private let path: String
     private let isRunning: () -> Bool
-    private let deliver: ([String], Bool) -> Void
+    private let deliver: ([String], Completion?) -> Void
     private let didPreview: (() -> Void)?
+    private let recordRead: (UInt64, Int) -> Void
     private let observeFileEvents: Bool
     private var reader: LogFileReader?
     private var identity: LogFileReader.Snapshot?
@@ -191,7 +197,7 @@ final class DetailLogMonitor {
     private var cursor: UInt64 = 0
     private var continuationScheduled = false
     private var terminalEOF: UInt64?
-    private var finished = false
+    private var completion: Completion?
     private var deliveryPending = false
     private var dirty = false
     private var stopped = false
@@ -200,13 +206,15 @@ final class DetailLogMonitor {
 
     init(
         path: String, isRunning: @escaping () -> Bool, observeFileEvents: Bool = true,
-        didPreview: (() -> Void)? = nil, deliver: @escaping ([String], Bool) -> Void
+        didPreview: (() -> Void)? = nil, recordRead: @escaping (UInt64, Int) -> Void = { _, _ in },
+        deliver: @escaping ([String], Completion?) -> Void
     ) {
         self.path = path
         self.isRunning = isRunning
         self.deliver = deliver
         self.observeFileEvents = observeFileEvents
         self.didPreview = didPreview
+        self.recordRead = recordRead
     }
 
     func start() {
@@ -219,7 +227,7 @@ final class DetailLogMonitor {
             }
             self.timer = timer
             timer.resume()
-            self.catchUp()
+            self.catchUp(checkCompletion: true)
         }
     }
 
@@ -244,7 +252,7 @@ final class DetailLogMonitor {
     }
 
     private func openReader() throws {
-        let reader = try LogFileReader(path: path)
+        let reader = try LogFileReader(path: path, recordRead: recordRead)
         let snapshot = try reader.snapshot()
         let preview = try reader.preview(at: snapshot)
         self.reader = reader
@@ -271,16 +279,27 @@ final class DetailLogMonitor {
     }
 
     private func catchUp(checkCompletion: Bool = false) {
-        guard !stopped, !finished else { return }
+        guard !stopped, completion == nil else { return }
         let completing = terminalEOF != nil || (checkCompletion && !isRunning())
         do {
-            if let reader, let identity,
-               try !reader.stillAtPath(path, snapshot: identity) || reader.snapshot().size < cursor {
-                resetReader()
+            if let reader, let previous = identity {
+                let observed = try reader.snapshot()
+                if !reader.stillAtPath(path, snapshot: previous) || observed.size < previous.size {
+                    // Once captured, the terminal EOF belongs to this file and snapshot.
+                    guard terminalEOF == nil else { throw CocoaError(.fileReadUnknown) }
+                    resetReader()
+                } else {
+                    identity = observed
+                }
             }
             if reader == nil { try openReader() }
-            if let reader, var framing = framer {
-                let end = try terminalEOF ?? reader.snapshot().size
+            if let reader, var framing = framer, let previous = identity {
+                let observed = try reader.snapshot()
+                guard reader.stillAtPath(path, snapshot: previous), observed.size >= previous.size else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                identity = observed
+                let end = terminalEOF ?? observed.size
                 if completing { terminalEOF = end }
                 // Publish the preview before draining, and keep the newest bounded rows
                 // while a previous delivery is waiting for the main actor.
@@ -298,12 +317,18 @@ final class DetailLogMonitor {
                         return
                     }
                 }
-                if completing, let tail = framing.take() { append(tail) }
+                if completing {
+                    guard try reader.snapshot().size >= end, reader.stillAtPath(path, snapshot: observed) else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    if let tail = framing.take() { append(tail) }
+                    completion = .drained
+                }
             }
         } catch {
             resetReader()
+            if completing { completion = .readFailed }
         }
-        if completing { finished = true }
         publish()
     }
 
@@ -328,16 +353,16 @@ final class DetailLogMonitor {
     }
 
     private func publish() {
-        guard !deliveryPending, dirty || finished else { return }
+        guard !deliveryPending, dirty || completion != nil else { return }
         deliveryPending = true
         dirty = false
         let rows = self.rows
-        let finished = self.finished
+        let completion = self.completion
         DispatchQueue.main.async {
-            self.deliver(rows, finished)
+            self.deliver(rows, completion)
             self.queue.async {
                 self.deliveryPending = false
-                if finished {
+                if completion != nil {
                     self.stopOnQueue()
                 } else if !self.stopped {
                     self.publish()

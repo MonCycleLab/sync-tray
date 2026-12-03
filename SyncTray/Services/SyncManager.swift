@@ -593,6 +593,13 @@ final class SyncManager: ObservableObject {
         profileStore = store
     }
 
+    static func testDuplicateProfileStartup(store: ProfileStore, logPath: String) -> Bool {
+        let manager = SyncManager(testingExternalCompletionWith: store)
+        guard store.enabledProfiles.count == 2, let profile = store.enabledProfiles.first else { return false }
+        manager.startWatchingAllProfiles(logPathForWatcher: { _ in logPath })
+        return manager.logWatchers.count == 1 && manager.logWatchers[profile.id]?.profileName == profile.name
+    }
+
     /// Exercise the same poller consumption and publication with controlled ordering.
     static func testExternalCompletionRace(store: ProfileStore, fixturePath: String) -> String? {
         let manager = SyncManager(testingExternalCompletionWith: store)
@@ -3059,9 +3066,14 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    private func startWatchingAllProfiles(profiles: [SyncProfile]? = nil) {
-        let enabledProfiles = (profiles ?? profileStore.profiles).filter { $0.isEnabled }
-        let enabledProfileIds = Set(enabledProfiles.map { $0.id })
+    private func startWatchingAllProfiles(
+        profiles: [SyncProfile]? = nil, logPathForWatcher: (SyncProfile) -> String = { $0.logPath }
+    ) {
+        // Disk profiles are sorted by filename and can include copies with the same UUID.
+        var enabledProfileIds: Set<UUID> = []
+        let enabledProfiles = (profiles ?? profileStore.profiles).filter {
+            $0.isEnabled && enabledProfileIds.insert($0.id).inserted
+        }
         let watchedProfileIds = Set(enabledProfiles.filter { $0.syncOnLocalChanges && !$0.isMountMode }.map { $0.id })
 
         let enabledLogPaths = Dictionary(uniqueKeysWithValues: enabledProfiles.map { ($0.id, $0.logPath) })
@@ -3084,7 +3096,7 @@ final class SyncManager: ObservableObject {
         // Add watchers only for profiles that don't already have them
         for profile in enabledProfiles {
             if logWatchers[profile.id] == nil {
-                startWatching(profile: profile)
+                startWatching(profile: profile, logPath: logPathForWatcher(profile))
             }
             // Skip directory watching for mount mode profiles (no need to watch - files stream on-demand)
             if directoryWatchers[profile.id] == nil && !profile.isMountMode && profile.syncOnLocalChanges {
@@ -3093,8 +3105,8 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    private func startWatching(profile: SyncProfile) {
-        let watcher = LogWatcher(logPath: profile.logPath)
+    private func startWatching(profile: SyncProfile, logPath: String? = nil) {
+        let watcher = LogWatcher(logPath: logPath ?? profile.logPath)
         watcher.profileName = profile.name
         watcher.delegate = self
         watcher.startWatching()

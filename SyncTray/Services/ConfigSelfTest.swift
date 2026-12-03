@@ -193,6 +193,8 @@ enum ConfigSelfTest {
             testBoundedLogReads,
             testDetailLogMonitor,
             testExternalCompletionFencing,
+            testDuplicateProfileStartup,
+            testDetailLogSnapshotInvalidation,
             testSyncPathKind,
             testRemoteBackendType,
             testSyncProgressAttributes,
@@ -10617,9 +10619,9 @@ enum ConfigSelfTest {
                     try? writer.write(contentsOf: Data(payload.utf8))
                     try? writer.close()
                 }
-            }, deliver: { lines, finished in
+            }, deliver: { lines, completion in
                 rows = lines
-                if finished { completions += 1 }
+                if completion == .drained { completions += 1 }
             })
             monitors.append(monitor)
             monitor.start()
@@ -10696,6 +10698,107 @@ enum ConfigSelfTest {
             let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
             let failure = SyncManager.testExternalCompletionRace(store: store, fixturePath: file.path)
             return report(name, slug, failure == nil, failure ?? "")
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testDuplicateProfileStartup() -> Bool {
+        let name = "AC-LM4", slug = "duplicate-profile-startup"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "synctray.selftest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return report(name, slug, false) }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var profile = SyncProfile(name: "First profile", syncOnLocalChanges: false, isEnabled: true)
+            try JSONEncoder().encode(profile).write(to: directory.appendingPathComponent("a.profile.json"))
+            profile.name = "Copied profile"
+            try JSONEncoder().encode(profile).write(to: directory.appendingPathComponent("z.profile.json"))
+            let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
+            let log = directory.appendingPathComponent("profile.log")
+            return report(name, slug, SyncManager.testDuplicateProfileStartup(store: store, logPath: log.path))
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testDetailLogSnapshotInvalidation() -> Bool {
+        let name = "AC-LM5", slug = "detail-log-snapshot-invalidation"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let chunk = LogFileReader.chunkSize
+        let backlog = Data(String(repeating: String(repeating: "x", count: 4095) + "\n", count: 40).utf8)
+        let prefix = Data("before\n".utf8)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            for scenario in ["backlog shrink", "terminal replacement", "terminal short read", "terminal missing path"] {
+                let file = directory.appendingPathComponent("profile.log")
+                try prefix.write(to: file, options: .atomic)
+                var hookFailure: Error?
+                var didAppend = false
+                var didMutate = false
+                var rows: [String] = []
+                var outcome: DetailLogMonitor.Completion?
+                let monitor = DetailLogMonitor(path: file.path, isRunning: {
+                    scenario == "backlog shrink"
+                }, observeFileEvents: false, didPreview: {
+                    guard !didAppend else { return }
+                    didAppend = true
+                    do {
+                        let writer = try FileHandle(forWritingTo: file)
+                        defer { try? writer.close() }
+                        try writer.seekToEnd()
+                        try writer.write(contentsOf: backlog)
+                    } catch { hookFailure = error }
+                }, recordRead: { offset, _ in
+                    guard !didMutate, offset == UInt64(prefix.count) else { return }
+                    didMutate = true
+                    do {
+                        switch scenario {
+                        case "terminal replacement":
+                            try Data("replacement\n".utf8).write(to: file, options: .atomic)
+                        case "terminal missing path":
+                            try FileManager.default.removeItem(at: file)
+                        default:
+                            let writer = try FileHandle(forWritingTo: file)
+                            defer { try? writer.close() }
+                            if scenario == "backlog shrink" {
+                                // The first live read still succeeds. Its next cursor is below
+                                // this size, which is itself below the previously observed EOF.
+                                let newSize = prefix.count + chunk + 16
+                                try writer.truncate(atOffset: UInt64(newSize))
+                                try writer.seek(toOffset: 0)
+                                try writer.write(contentsOf: Data("after!\n".utf8))
+                            } else {
+                                try writer.truncate(atOffset: UInt64(prefix.count + 1))
+                            }
+                        }
+                    } catch { hookFailure = error }
+                }, deliver: { lines, completion in
+                    rows = lines
+                    outcome = completion
+                })
+                monitor.start()
+                defer { monitor.stop() }
+                let deadline = Date().addingTimeInterval(6)
+                while rows.first != "after!" && outcome == nil && Date() < deadline {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                }
+                if scenario == "backlog shrink" {
+                    guard rows.first == "after!", !rows.contains("before"), outcome == nil else {
+                        return report(name, slug, false, "(shrink with backlog did not reset preview and framing)")
+                    }
+                } else if outcome != .readFailed {
+                    return report(name, slug, false, "(\(scenario) must report an incomplete terminal read)")
+                }
+                // Terminal delivery follows all hook invocations on the monitor queue.
+                if scenario != "backlog shrink", let hookFailure { throw hookFailure }
+            }
+            return report(name, slug, true)
         } catch {
             return report(name, slug, false, "(\(error))")
         }

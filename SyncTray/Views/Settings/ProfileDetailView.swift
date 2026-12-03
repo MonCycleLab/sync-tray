@@ -4669,9 +4669,6 @@ struct ProfileDetailView: View {
     private func checkForRunningInitialSync() {
         let syncLogPath = profile.logPath
 
-        // Check if initial log exists (indicates an initial sync was started by this view)
-        guard FileManager.default.fileExists(atPath: syncLogPath) else { return }
-
         // Check if SyncManager detected a running sync for this profile
         // SyncManager uses lock file detection which is more reliable than pgrep.
         //
@@ -4699,12 +4696,18 @@ struct ProfileDetailView: View {
         let monitor = DetailLogMonitor(path: path, isRunning: {
             let holder = SyncRunLock.parseHolder(try? String(contentsOfFile: lockPath, encoding: .utf8))
             return SyncRunLock.isLive(holder, isAlive: SyncRunLock.processIsAlive)
-        }, deliver: { lines, finished in
+        }, deliver: { lines, result in
             guard logMonitorGeneration == generation else { return }
             resyncOutputLines = lines
-            if finished {
+            if let result {
                 stopLogFileMonitor()
-                let completion = syncManager.wasRunAborted(for: profileId) ? "■ Sync aborted" : "✓ Sync completed"
+                let completion: String
+                switch result {
+                case .drained:
+                    completion = syncManager.wasRunAborted(for: profileId) ? "■ Sync aborted" : "✓ Sync completed"
+                case .readFailed:
+                    completion = "⚠️ Could not read the end of the sync log. Output may be incomplete."
+                }
                 var payload = lines.reduce(completion.utf8.count) { $0 + $1.utf8.count }
                 while resyncOutputLines.count > maxOutputLines - 2 || payload > 16 * 1024 * 1024 {
                     payload -= resyncOutputLines.removeFirst().utf8.count
