@@ -38,6 +38,7 @@ enum ConfigSelfTest {
         try? FileManager.default.removeItem(atPath: selfTestRoot)
         try? FileManager.default.createDirectory(atPath: selfTestRoot, withIntermediateDirectories: true)
 
+        let originalInstallID = UserDefaults.standard.string(forKey: "installationId")
         var allPassed = true
         let checks: [() -> Bool] = [
             testProfileFileFullFields,
@@ -240,6 +241,21 @@ enum ConfigSelfTest {
             if !check() { allPassed = false }
         }
 
+        // Exercise the real entry points as well as the telemetry calls made by fixtures.
+        let telemetry = TelemetryService.shared
+        telemetry.configure()
+        telemetry.flushForExit()
+        let identity = TelemetryService.diagnosticResourceAttributes(includeInstallIdentity: true)
+        let optInExercise = CommandLine.arguments.contains("-telemetryEnabled")
+        let configuredExercise = UserDefaults.standard.bool(forKey: "telemetryEnabled")
+            && !TelemetryService.diagnosticExportHeaders.isEmpty
+        let isolated = (!optInExercise || configuredExercise)
+            && !SyncTraySettings.telemetryEnabled && !telemetry.hasConfiguredProviders
+            && !TelemetryService.isDiagnosticExportConfigured
+            && identity["service.instance.id"] == nil && identity["enduser.id"] == nil
+            && UserDefaults.standard.string(forKey: "installationId") == originalInstallID
+        let evidence = optInExercise && configuredExercise ? "(raw opt-in and export headers present)" : ""
+        if !report("AC-LM7", "self-test-telemetry-isolation", isolated, evidence) { allPassed = false }
         return allPassed ? 0 : 1
     }
 

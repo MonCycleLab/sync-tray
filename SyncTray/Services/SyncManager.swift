@@ -629,16 +629,18 @@ final class SyncManager: ObservableObject {
         guard let firstDeadline = pending(main).fireDate else { return "first batch timer missing" }
         change("second/keep", for: other)
         let otherDeadline = pending(other).fireDate
-        for index in 2...100_000 {
+        for index in 2..<100_000 {
             change("nested/file-\(index)", for: main)
         }
+        let beforeLastChange = Date()
+        change("nested/file-100000", for: main)
         change("nested/.DS_Store", for: main)
         let largeBatch = pending(main)
         guard manager.currentSyncChangeCounts[main.id] == 100_000, largeBatch.count == 100_000,
               largeBatch.samples == ["nested/file-1", "nested/file-2", "nested/file-3"],
               manager.recentChanges.map(\.path) == (99_981...100_000).reversed().map({ "nested/file-\($0)" }),
               let latestDeadline = largeBatch.fireDate, latestDeadline > firstDeadline,
-              latestDeadline.timeIntervalSinceNow > 1.5, notices.isEmpty,
+              latestDeadline.timeIntervalSince(beforeLastChange) >= 2, notices.isEmpty,
               manager.currentSyncChangeCounts[other.id] == 1, pending(other).count == 1,
               pending(other).fireDate == otherDeadline else {
             return "continuous traffic lost a change, exceeded retention, or moved another profile's timer"
