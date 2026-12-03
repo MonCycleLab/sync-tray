@@ -185,8 +185,7 @@ jobs:
   # ===========================================================================
   # test — compile the Debug build as a smoke test. SyncTray has no XCTest
   # target in its scheme (see project.json `test` target), so the build itself
-  # is the gate. Single-arch (ONLY_ACTIVE_ARCH=YES) — a smoke build only needs
-  # to prove it compiles; the universal binary is built in release-macos.
+  # and self-test are the gate. The fork's trial PR tests a universal build.
   # Skipped for /beta comments — the Release build there already validates
   # compilation, so a separate Debug build would just burn macOS minutes.
   # ===========================================================================
@@ -194,6 +193,8 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.run_build == 'true' && github.event_name != 'issue_comment'
     runs-on: macos-latest
+    env:
+      TRIAL_PR: ${{ github.repository == 'MonCycleLab/sync-tray' && github.event_name == 'pull_request' && github.event.pull_request.number == 1 && github.event.pull_request.head.repo.full_name == 'MonCycleLab/sync-tray' && github.head_ref == 'performance-optimization' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -229,6 +230,10 @@ jobs:
           # names the failing compile units but not a single `error:` line —
           # leaving a compile failure undiagnosable from CI alone.
           set -o pipefail
+          active_arch=YES
+          if [ "$TRIAL_PR" = true ]; then
+            active_arch=NO
+          fi
           rc=0
           xcodebuild -project SyncTray.xcodeproj \
             -scheme SyncTray \
@@ -237,7 +242,7 @@ jobs:
             -clonedSourcePackagesDirPath .spm \
             -onlyUsePackageVersionsFromResolvedFile \
             build \
-            ONLY_ACTIVE_ARCH=YES \
+            ONLY_ACTIVE_ARCH="$active_arch" \
             CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             > "$RUNNER_TEMP/xcodebuild.log" 2>&1 || rc=$?
@@ -268,7 +273,7 @@ jobs:
             echo "Debug binary not found at $APP — the build layout changed."
             exit 1
           fi
-          python3 - "$APP" <<'PY'
+          cat > "$RUNNER_TEMP/synctray-self-test.py" <<'PY'
           import http.server
           import os
           import subprocess
@@ -306,6 +311,42 @@ jobs:
               finally:
                   recorder.shutdown()
           PY
+          python3 "$RUNNER_TEMP/synctray-self-test.py" "$APP"
+
+      - name: Package and verify Mac trial ZIP
+        if: env.TRIAL_PR == 'true'
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Debug/SyncTray.app"
+          zip="$RUNNER_TEMP/SyncTray-Mac-Trial.zip"
+          extracted="$(mktemp -d "$RUNNER_TEMP/synctray-trial.XXXXXX")"
+          echo "Packaged PR head: $(git rev-parse HEAD)"
+          sw_vers
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+          ditto -x -k "$zip" "$extracted"
+          diff -qr "$app" "$extracted/SyncTray.app"
+          app="$extracted/SyncTray.app"
+          plutil -lint "$app/Contents/Info.plist"
+          binary="$app/Contents/MacOS/SyncTray"
+          test -x "$binary"
+          file "$binary"
+          lipo -verify_arch arm64 x86_64 "$binary"
+          vtool -show-build "$binary"
+          codesign -dv --verbose=4 "$app" || true
+          codesign --verify --deep --strict --verbose=2 "$app" || true
+          spctl --assess --type execute --verbose=4 "$app" || true
+          python3 "$RUNNER_TEMP/synctray-self-test.py" "$binary"
+          stat -f 'Trial ZIP size: %z bytes' "$zip"
+          shasum -a 256 "$zip"
+
+      - name: Upload Mac trial ZIP
+        if: env.TRIAL_PR == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SyncTray-Mac-Trial
+          path: ${{ runner.temp }}/SyncTray-Mac-Trial.zip
+          if-no-files-found: error
+          compression-level: 0
 
   # ===========================================================================
   # version — calculate the next version from conventional commits and create
