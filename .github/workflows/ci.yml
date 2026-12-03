@@ -330,8 +330,8 @@ jobs:
           binary="$app/Contents/MacOS/SyncTray"
           test -x "$binary"
           file "$binary"
-          lipo -verify_arch arm64 x86_64 "$binary"
-          vtool -show-build "$binary"
+          lipo "$binary" -verify_arch arm64 x86_64
+          xcrun vtool -show-build "$binary"
           codesign -dv --verbose=4 "$app" || true
           codesign --verify --deep --strict --verbose=2 "$app" || true
           spctl --assess --type execute --verbose=4 "$app" || true
