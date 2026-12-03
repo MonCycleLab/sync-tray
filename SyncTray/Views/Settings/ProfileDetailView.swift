@@ -4695,6 +4695,7 @@ struct ProfileDetailView: View {
         let generation = logMonitorGeneration
         let profileId = profile.id
         let lockPath = profile.lockFilePath
+        let settleProfile = syncManager.resumedDetailCompletion(for: profileId)
         let monitor = DetailLogMonitor(path: path, isRunning: {
             let holder = SyncRunLock.parseHolder(try? String(contentsOfFile: lockPath, encoding: .utf8))
             return SyncRunLock.isLive(holder, isAlive: SyncRunLock.processIsAlive)
@@ -4703,10 +4704,15 @@ struct ProfileDetailView: View {
             resyncOutputLines = lines
             if finished {
                 stopLogFileMonitor()
+                let completion = syncManager.wasRunAborted(for: profileId) ? "■ Sync aborted" : "✓ Sync completed"
+                var payload = lines.reduce(completion.utf8.count) { $0 + $1.utf8.count }
+                while resyncOutputLines.count > maxOutputLines - 2 || payload > 16 * 1024 * 1024 {
+                    payload -= resyncOutputLines.removeFirst().utf8.count
+                }
                 appendOutputLine("")
-                appendOutputLine(syncManager.wasRunAborted(for: profileId) ? "■ Sync aborted" : "✓ Sync completed")
+                appendOutputLine(completion)
                 isRunningResync = false
-                syncManager.refreshSettings()
+                settleProfile()
             }
         })
         logFileMonitor = monitor

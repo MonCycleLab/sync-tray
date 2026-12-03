@@ -30,7 +30,7 @@ final class LogFileReader {
 
     func snapshot() throws -> Snapshot {
         var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+        guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
             throw CocoaError(.fileReadUnknown)
         }
         return Snapshot(size: UInt64(info.st_size), device: info.st_dev, inode: info.st_ino)
@@ -38,7 +38,7 @@ final class LogFileReader {
 
     func stillAtPath(_ path: String, snapshot: Snapshot) -> Bool {
         var info = stat()
-        return stat(path, &info) == 0 && info.st_dev == snapshot.device && info.st_ino == snapshot.inode
+        return fstatat(AT_FDCWD, path, &info, 0) == 0 && info.st_dev == snapshot.device && info.st_ino == snapshot.inode
     }
 
     func read(at offset: UInt64, count: Int) throws -> Data {
@@ -181,6 +181,8 @@ final class DetailLogMonitor {
     private let path: String
     private let isRunning: () -> Bool
     private let deliver: ([String], Bool) -> Void
+    private let didPreview: (() -> Void)?
+    private let observeFileEvents: Bool
     private var reader: LogFileReader?
     private var identity: LogFileReader.Snapshot?
     private var source: DispatchSourceFileSystemObject?
@@ -196,10 +198,15 @@ final class DetailLogMonitor {
     private var rows: [String] = []
     private var payload = 0
 
-    init(path: String, isRunning: @escaping () -> Bool, deliver: @escaping ([String], Bool) -> Void) {
+    init(
+        path: String, isRunning: @escaping () -> Bool, observeFileEvents: Bool = true,
+        didPreview: (() -> Void)? = nil, deliver: @escaping ([String], Bool) -> Void
+    ) {
         self.path = path
         self.isRunning = isRunning
         self.deliver = deliver
+        self.observeFileEvents = observeFileEvents
+        self.didPreview = didPreview
     }
 
     func start() {
@@ -248,6 +255,8 @@ final class DetailLogMonitor {
         payload = rows.reduce(0) { $0 + $1.utf8.count }
         dirty = true
 
+        didPreview?()
+        guard observeFileEvents else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: reader.descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: queue
         )

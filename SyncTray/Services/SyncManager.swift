@@ -475,7 +475,7 @@ final class SyncManager: ObservableObject {
     /// Timers polling for sync completion
     private var syncRunGenerations: [UUID: UUID] = [:]
     private var externalCompletions: [UUID: ExternalCompletion] = [:]
-    private var externalLookupPaths: [UUID: String] = [:]
+    private var externalLookups: [UUID: ExternalCompletion] = [:]
     private var syncCompletionPollers: [UUID: DispatchSourceTimer] = [:]
 
     // MARK: - Auto-Fix Backoff State
@@ -587,6 +587,87 @@ final class SyncManager: ObservableObject {
         refreshSettingsFile()
         startConfigWatcher()
     }
+
+    #if DEBUG
+    private init(testingExternalCompletionWith store: ProfileStore) {
+        profileStore = store
+    }
+
+    /// Exercise the same poller consumption and publication with controlled ordering.
+    static func testExternalCompletionRace(store: ProfileStore, fixturePath: String) -> String? {
+        let manager = SyncManager(testingExternalCompletionWith: store)
+        let first = SyncProfile(name: "S1 first", syncOnLocalChanges: false, isEnabled: true, isMuted: true)
+        let other = SyncProfile(name: "S1 second", syncOnLocalChanges: false, isEnabled: true, isMuted: true)
+        store.profiles = [first, other]
+        let id = first.id
+        func adopt(_ profile: SyncProfile) -> ExternalCompletion {
+            manager.profileStates[profile.id] = .syncing
+            manager.startPollingForSyncCompletion(profile: profile, pid: getpid())
+            return manager.externalCompletions[profile.id]!
+        }
+        func loggedStart() {
+            manager.processLogEvent(
+                ParsedLogEvent(timestamp: Date(), type: .syncStarted, rawLine: "Starting bisync"), profileId: id)
+        }
+
+        let queued = adopt(first)
+        let oldTimer = manager.syncCompletionPollers[id]
+        let second = adopt(other)
+        loggedStart()
+        guard oldTimer?.isCancelled == true, manager.syncCompletionPollers[id] == nil,
+              manager.externalCompletions[id] == nil, !manager.monitoringExternalSyncs.contains(id) else {
+            return "a genuine start failed to clear its former monitor"
+        }
+        let replacement = adopt(first)
+        manager.handleExternalSyncCompleted(profileId: id, completion: queued)
+        guard manager.externalCompletions[id] == replacement, manager.externalLookups[id] == nil,
+              manager.monitoringExternalSyncs.contains(id), manager.profileStates[id] == .syncing else {
+            return "the queued old callback reached the lookup or touched a replacement monitor"
+        }
+
+        let transitions: [(String, () -> Void)] = [
+            ("new run", loggedStart),
+            ("terminal event", {
+                manager.processLogEvent(ParsedLogEvent(timestamp: Date(), type: .syncCompleted,
+                                                       rawLine: "Bisync completed successfully"), profileId: id)
+            }),
+            ("disable", { manager.invalidateExternalCompletions(enabledLogPaths: [other.id: other.logPath]) }),
+            ("path change", {
+                manager.invalidateExternalCompletions(enabledLogPaths: [id: "moved", other.id: other.logPath])
+            }),
+            // Pause and abort invoke the same ownership transition before any process operations.
+            ("pause ownership", { manager.advanceSyncRun(for: id)
+                manager.profileStates[id] = .paused }),
+            ("abort ownership", { manager.advanceSyncRun(for: id)
+                manager.abortingProfiles.insert(id) }),
+        ]
+        for (label, transition) in transitions {
+            let pending = adopt(first)
+            guard manager.consumeExternalCompletion(profileId: id, completion: pending),
+                  !manager.monitoringExternalSyncs.contains(id), manager.syncCompletionPollers[id] == nil else {
+                return "valid poller was not consumed once"
+            }
+            let lookup = DispatchQueue.global(qos: .utility).sync {
+                Self.readLastError(fromLogAt: fixturePath)
+            }
+            guard lookup == "S1 completion fixture" else { return "fixture lookup failed" }
+            transition()
+            let state = manager.profileStates[id]
+            let error = manager.profileErrors[id]
+            let time = manager.lastSyncTime
+            manager.publishExternalSyncCompletion(lookup, profileId: id, completion: pending)
+            guard manager.profileStates[id] == state, manager.profileErrors[id] == error,
+                  manager.lastSyncTime == time, manager.externalCompletions[other.id] == second else {
+                return "stale lookup changed state after \(label)"
+            }
+        }
+        guard manager.consumeExternalCompletion(profileId: other.id, completion: second) else {
+            return "other profile lost its poller"
+        }
+        manager.publishExternalSyncCompletion(nil, profileId: other.id, completion: second)
+        return manager.profileStates[other.id] == .idle && manager.lastSyncTime != nil ? nil : "no-message fallback"
+    }
+    #endif
 
     deinit {
         configFileWatcher?.stop()
@@ -1408,12 +1489,25 @@ final class SyncManager: ObservableObject {
     /// Set the syncing state for a profile (used by views running direct resyncs)
     func setSyncing(for profileId: UUID, isSyncing: Bool) {
         if isSyncing {
+            advanceSyncRun(for: profileId)
             profileStates[profileId] = .syncing
             profileErrors[profileId] = nil
         } else {
             profileStates[profileId] = .idle
         }
         updateAggregateState()
+    }
+
+    /// Detail panels may settle an untracked run after the lock holder exits.
+    func resumedDetailCompletion(for profileId: UUID) -> () -> Void {
+        let generation = syncRunGenerations[profileId]
+        return { [weak self] in
+            guard let self, self.syncRunGenerations[profileId] == generation,
+                  self.profileStates[profileId] == .syncing, !self.isAborting(for: profileId),
+                  !self.monitoringExternalSyncs.contains(profileId),
+                  self.externalLookups[profileId] == nil else { return }
+            self.setSyncing(for: profileId, isSyncing: false)
+        }
     }
 
     /// Returns true if we're monitoring an externally-started sync for this profile
@@ -2186,6 +2280,7 @@ final class SyncManager: ObservableObject {
     func pauseProfile(_ profileId: UUID) {
         guard let profile = profileStore.profile(for: profileId) else { return }
 
+        advanceSyncRun(for: profileId)
         pausedProfiles.insert(profileId)
 
         // Stop directory watcher for this profile
@@ -2257,8 +2352,6 @@ final class SyncManager: ObservableObject {
             }
             signalled = true
         }
-        // Stop any external-sync completion poller watching this profile.
-        advanceSyncRun(for: profile.id)
         // Remove the lock file so the next run isn't blocked by a stale lock.
         try? FileManager.default.removeItem(atPath: profile.lockFilePath)
         return signalled
@@ -2762,7 +2855,6 @@ final class SyncManager: ObservableObject {
         for profile in profileStore.enabledProfiles where !profile.isMountMode {
             if let pid = detectRunningSyncPID(for: profile) {
                 profileStates[profile.id] = .syncing
-                monitoringExternalSyncs.insert(profile.id)
                 startPollingForSyncCompletion(profile: profile, pid: pid)
                 resumedCount += 1
             }
@@ -2802,6 +2894,7 @@ final class SyncManager: ObservableObject {
         syncCompletionPollers[profileId]?.cancel()
         syncCompletionPollers[profileId] = timer
         externalCompletions[profileId] = completion
+        monitoringExternalSyncs.insert(profileId)
         timer.resume()
     }
 
@@ -2813,17 +2906,12 @@ final class SyncManager: ObservableObject {
 
     private func advanceSyncRun(for profileId: UUID) {
         syncRunGenerations[profileId] = UUID()
-        externalLookupPaths[profileId] = nil
+        externalLookups[profileId] = nil
         clearExternalCompletion(for: profileId)
     }
 
     private func handleExternalSyncCompleted(profileId: UUID, completion: ExternalCompletion) {
-        guard externalCompletions[profileId] == completion,
-              syncRunGenerations[profileId] == completion.generation,
-              monitoringExternalSyncs.contains(profileId) else { return }
-
-        clearExternalCompletion(for: profileId)
-        externalLookupPaths[profileId] = completion.logPath
+        guard consumeExternalCompletion(profileId: profileId, completion: completion) else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let error = Self.readLastError(fromLogAt: completion.logPath)
             DispatchQueue.main.async {
@@ -2832,10 +2920,20 @@ final class SyncManager: ObservableObject {
         }
     }
 
+    private func consumeExternalCompletion(profileId: UUID, completion: ExternalCompletion) -> Bool {
+        guard externalCompletions[profileId] == completion,
+              syncRunGenerations[profileId] == completion.generation,
+              monitoringExternalSyncs.contains(profileId) else { return false }
+
+        clearExternalCompletion(for: profileId)
+        externalLookups[profileId] = completion
+        return true
+    }
+
     private func publishExternalSyncCompletion(_ error: String?, profileId: UUID, completion: ExternalCompletion) {
         guard syncRunGenerations[profileId] == completion.generation,
-              externalLookupPaths[profileId] == completion.logPath else { return }
-        externalLookupPaths[profileId] = nil
+              externalLookups[profileId] == completion else { return }
+        externalLookups[profileId] = nil
         guard let profile = profileStore.profile(for: profileId), profile.isEnabled,
               profile.logPath == completion.logPath, profileStates[profileId] == .syncing,
               !isAborting(for: profileId) else { return }
@@ -2948,18 +3046,22 @@ final class SyncManager: ObservableObject {
             .store(in: &cancellables)
     }
 
+    private func invalidateExternalCompletions(enabledLogPaths: [UUID: String]) {
+        for (id, completion) in externalCompletions where enabledLogPaths[id] != completion.logPath {
+            advanceSyncRun(for: id)
+        }
+        for (id, completion) in externalLookups where enabledLogPaths[id] != completion.logPath {
+            advanceSyncRun(for: id)
+        }
+    }
+
     private func startWatchingAllProfiles(profiles: [SyncProfile]? = nil) {
         let enabledProfiles = (profiles ?? profileStore.profiles).filter { $0.isEnabled }
         let enabledProfileIds = Set(enabledProfiles.map { $0.id })
         let watchedProfileIds = Set(enabledProfiles.filter { $0.syncOnLocalChanges && !$0.isMountMode }.map { $0.id })
 
         let enabledLogPaths = Dictionary(uniqueKeysWithValues: enabledProfiles.map { ($0.id, $0.logPath) })
-        for (id, completion) in externalCompletions where enabledLogPaths[id] != completion.logPath {
-            advanceSyncRun(for: id)
-        }
-        for (id, path) in externalLookupPaths where enabledLogPaths[id] != path {
-            advanceSyncRun(for: id)
-        }
+        invalidateExternalCompletions(enabledLogPaths: enabledLogPaths)
         for id in syncRunGenerations.keys where !enabledProfileIds.contains(id) {
             syncRunGenerations[id] = nil
         }

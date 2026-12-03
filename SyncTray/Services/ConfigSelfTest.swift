@@ -191,6 +191,8 @@ enum ConfigSelfTest {
             testMountErrorCategories,
             testMountFailureLogAndWiring,
             testBoundedLogReads,
+            testDetailLogMonitor,
+            testExternalCompletionFencing,
             testSyncPathKind,
             testRemoteBackendType,
             testSyncProgressAttributes,
@@ -10563,6 +10565,152 @@ enum ConfigSelfTest {
                 return report(name, slug, false, "(exact-cap, malformed, and oversized recovery)")
             }
             return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testDetailLogMonitor() -> Bool {
+        let name = "AC-LM2", slug = "detail-log-monitor"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("profile.log")
+        let lock = directory.appendingPathComponent("running")
+        let moved = directory.appendingPathComponent("old.log")
+        var monitors: [DetailLogMonitor] = []
+        defer {
+            for monitor in monitors { monitor.stop() }
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        func waitFor(_ condition: () -> Bool, seconds: TimeInterval = 6) -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !condition() && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            return condition()
+        }
+
+        func append(_ data: Data) throws {
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: data)
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: lock)
+            try Data("preview\npartial".utf8).write(to: file)
+            let payload = "-completed\n" + String(repeating: String(repeating: "x", count: 4095) + "\n", count: 40)
+                + "catch-up checkpoint\n"
+            var rows: [String] = []
+            var completions = 0
+            let monitor = DetailLogMonitor(path: file.path, isRunning: {
+                FileManager.default.fileExists(atPath: lock.path)
+            }, didPreview: {
+                let writer = try? FileHandle(forWritingTo: file)
+                if let writer {
+                    _ = try? writer.seekToEnd()
+                    try? writer.write(contentsOf: Data(payload.utf8))
+                    try? writer.close()
+                }
+            }, deliver: { lines, finished in
+                rows = lines
+                if finished { completions += 1 }
+            })
+            monitors.append(monitor)
+            monitor.start()
+            guard waitFor({ rows.last == "catch-up checkpoint" }), rows.count == 43,
+                  rows.first == "preview", rows.dropFirst().first == "partial-completed" else {
+                return report(name, slug, false, "(snapshot to registration gap and multiple catch-up chunks)")
+            }
+            // Observe a shrink on the same inode, then replace it while the source is live.
+            let writer = try FileHandle(forWritingTo: file)
+            try writer.truncate(atOffset: 0)
+            try writer.write(contentsOf: Data("truncated\n".utf8))
+            try writer.close()
+            // Use a separate monitor without the preview mutation hook for the remaining cases.
+            monitor.stop()
+            rows = []
+            let replacement = DetailLogMonitor(path: file.path, isRunning: {
+                FileManager.default.fileExists(atPath: lock.path)
+            }, deliver: { lines, finished in
+                rows = lines
+                if finished { completions += 1 }
+            })
+            monitors.append(replacement)
+            replacement.start()
+            guard waitFor({ rows == ["truncated"] }) else { return report(name, slug, false, "(fresh preview)") }
+            try append(Data("extra padding\n".utf8))
+            guard waitFor({ rows.last == "extra padding" }) else { return report(name, slug, false, "(append)") }
+            let truncating = try FileHandle(forWritingTo: file)
+            try truncating.truncate(atOffset: 0)
+            try truncating.write(contentsOf: Data("reset\n".utf8))
+            try truncating.close()
+            guard waitFor({ rows == ["reset"] }) else { return report(name, slug, false, "(observed truncate)") }
+            try FileManager.default.moveItem(at: file, to: moved)
+            try Data("replacement\n".utf8).write(to: file)
+            guard waitFor({ rows == ["replacement"] }) else { return report(name, slug, false, "(path replacement)") }
+            try append(Data("after old cancel\nterminal without LF".utf8))
+            guard waitFor({ rows.last == "after old cancel" }) else {
+                return report(name, slug, false, "(append after old descriptor cancellation)")
+            }
+            try FileManager.default.removeItem(at: lock)
+            guard waitFor({ completions == 1 }), rows == ["replacement", "after old cancel", "terminal without LF"] else {
+                return report(name, slug, false, "(drain and one terminal suffix)")
+            }
+
+            var polled: [String] = []
+            let polling = DetailLogMonitor(path: file.path, isRunning: { true }, observeFileEvents: false) {
+                lines, _ in polled = lines
+            }
+            monitors.append(polling)
+            polling.start()
+            guard waitFor({ polled.count == 2 }) else { return report(name, slug, false, "(poll-only preview)") }
+            try append(Data(" completed\n".utf8))
+            guard waitFor({ polled.last == "terminal without LF completed" }) else {
+                return report(name, slug, false, "(poll-only append)")
+            }
+
+            var stoppedDeliveries = 0
+            let unavailable = directory.appendingPathComponent("unavailable.log")
+            let retry = DetailLogMonitor(path: unavailable.path, isRunning: { true }) { _, _ in
+                stoppedDeliveries += 1
+            }
+            monitors.append(retry)
+            retry.start()
+            _ = waitFor({ false }, seconds: 0.1)
+            retry.stop()
+            try Data("should stay stopped\n".utf8).write(to: unavailable)
+            guard !waitFor({ stoppedDeliveries > 0 }, seconds: 1.2) else {
+                return report(name, slug, false, "(stop during unavailable-file retry)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testExternalCompletionFencing() -> Bool {
+        let name = "AC-LM3", slug = "external-completion-fencing"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("external.log")
+        let suite = "synctray.selftest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return report(name, slug, false) }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let content = """
+            {"level":"error","msg":"S1 completion fixture"}
+            2026-12-02 12:00:01 - Bisync failed with exit code 1
+            """
+            try Data(content.utf8).write(to: file)
+            let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
+            let failure = SyncManager.testExternalCompletionRace(store: store, fixturePath: file.path)
+            return report(name, slug, failure == nil, failure ?? "")
         } catch {
             return report(name, slug, false, "(\(error))")
         }
