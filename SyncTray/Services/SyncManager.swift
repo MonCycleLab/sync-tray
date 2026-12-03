@@ -751,7 +751,7 @@ final class SyncManager: ObservableObject {
     }
 
     static func testWatcherAbortAbandon(store: ProfileStore, directory: URL) throws -> String? {
-        for scenario in ["persistent read failure", "cancelled sleep", "missing path"] {
+        for scenario in ["persistent read failure", "cancelled sleep", "missing path", "external restart"] {
             var alerts: [String] = []
             let notifications = NotificationService(testSubmit: { alerts.append($0.content.body) })
             let manager = SyncManager(testingWith: store, notifications: notifications)
@@ -779,7 +779,8 @@ final class SyncManager: ObservableObject {
             let new = "2026-12-02 12:01:00 - Starting bisync\n"
                 + "2026-12-02 12:02:00 - Bisync failed with exit code 2\n"
             try Data(old.utf8).write(to: file)
-            if scenario == "missing path" { try FileManager.default.moveItem(at: file, to: hidden) }
+            let pathIsMissing = scenario == "missing path" || scenario == "external restart"
+            if pathIsMissing { try FileManager.default.moveItem(at: file, to: hidden) }
             manager.abortingProfiles.insert(id)
             manager.profileStates[id] = .syncing
             let task = Task {
@@ -810,34 +811,47 @@ final class SyncManager: ObservableObject {
                   manager.canStartRun(for: profile), manager.profileStates[id] == .idle, alerts.isEmpty else {
                 return "\(scenario) did not release stopping or restart gates"
             }
-            guard case .granted(let token) = manager.exclusiveRunRegistry.begin(
-                profileId: id, source: .unlockAndResync, runLock: .none, sessionLock: .none,
-                isAlive: { _ in false }, now: Date(), placeholder: "self-test"
-            ) else { return "\(scenario) could not mark the new run live" }
-            defer { manager.exclusiveRunRegistry.end(token) }
-            // Clear ordinary suppression as the real app-initiated start does. The
-            // watcher must still fence the unread old failure independently.
-            manager.abortSuppressUntil[id] = nil
-            failReads = false
-            if scenario == "missing path" {
-                try FileManager.default.moveItem(at: hidden, to: file)
-                guard waitFor({ watcher.readOffset == UInt64(old.utf8.count) }), alerts.isEmpty else {
-                    return "missing-path recovery replayed ambiguous history"
-                }
+            func writeNewRun() throws {
+                let writer = try FileHandle(forWritingTo: file)
+                defer { try? writer.close() }
+                try writer.seekToEnd()
+                try writer.write(contentsOf: Data(new.utf8))
             }
-            let writer = try FileHandle(forWritingTo: file)
-            defer { try? writer.close() }
-            try writer.seekToEnd()
-            try writer.write(contentsOf: Data(new.utf8))
-            // For the two readable snapshots, both runs are present on disk before
-            // the watcher retries. Missing-path recovery has already fenced its file.
-            watcher.setActivelySyncing(true)
-            let end = UInt64(old.utf8.count + new.utf8.count)
-            guard waitFor({ watcher.readOffset == end }), alerts.count == 1,
+            if scenario == "external restart" {
+                // A restored file without an app-owned boundary still starts at EOF.
+                try FileManager.default.moveItem(at: hidden, to: file)
+                failReads = false
+                guard waitFor({ watcher.readOffset == UInt64(old.utf8.count) }), alerts.isEmpty else {
+                    return "external recovery replayed ambiguous history"
+                }
+                guard case .granted(let token) = manager.exclusiveRunRegistry.begin(
+                    profileId: id, source: .unlockAndResync, runLock: .none, sessionLock: .none,
+                    isAlive: { _ in false }, now: Date(), placeholder: "self-test"
+                ) else { return "external recovery could not mark its next run live" }
+                defer { manager.exclusiveRunRegistry.end(token) }
+                try writeNewRun()
+                watcher.readPendingLines()
+            } else {
+                if scenario == "missing path", FileManager.default.fileExists(atPath: file.path) {
+                    return "fixture log must remain absent until Sync Now launches"
+                }
+                // Exercise the launch wrapper used by Sync Now. Both new records are
+                // on disk before the watcher can recover. Keep the stale file hidden.
+                try manager.launchSyncWriter(for: id) {
+                    try writeNewRun()
+                }
+                guard manager.profileStates[id] == .idle, alerts.isEmpty else {
+                    return "fixture delivered records before recovery"
+                }
+                if scenario == "missing path" { try FileManager.default.removeItem(at: hidden) }
+                failReads = false
+            }
+            let end = UInt64(new.utf8.count + (scenario == "missing path" ? 0 : old.utf8.count))
+            guard waitFor({ watcher.readOffset == end }), alerts == ["Sync failed: Exit code 2"],
                   manager.profileStates[id] == .error("Exit code 2") else {
                 return "\(scenario) did not report only the new run's failure"
             }
-            print("AC-LM12 \(scenario) released abort ownership after \(waits) waits and fenced the old failure")
+            print("AC-LM12 \(scenario) released abort ownership after \(waits) waits and delivered only the new run's failure at byte \(end)")
         }
         return nil
     }
@@ -3784,6 +3798,13 @@ final class SyncManager: ObservableObject {
         updateAggregateState()
     }
 
+    private func launchSyncWriter<T>(for profileId: UUID, _ launch: () throws -> T) rethrows -> T {
+        logWatchers[profileId]?.captureAppLaunchBoundary()
+        // A new app-driven run's failure belongs to that run.
+        abortSuppressUntil[profileId] = nil
+        return try launch()
+    }
+
     private func runSyncScript(for profile: SyncProfile, trigger: String = "manual") async {
         // Never start a run while an abort is still stopping the last one — the abort's
         // monitor would stop this run too.
@@ -3847,13 +3868,10 @@ final class SyncManager: ObservableObject {
         // the schedule comes back together with the restart instead of staying off until
         // the next Save. If the agent is already loaded (a Save reinstalled it meanwhile),
         // run the script as usual.
-        // A new run, started after the abort finished: its failures are its own again.
-        abortSuppressUntil[profile.id] = nil
-
         let restoreDeferredAgent = agentLoadDeferredByAbort.remove(profile.id) != nil
             && !setupService.isLoaded(profile: profile)
         if restoreDeferredAgent && profile.syncOnLocalChanges {
-            if setupService.loadAgent(for: profile) { return }
+            if launchSyncWriter(for: profile.id, { setupService.loadAgent(for: profile) }) { return }
             agentLoadDeferredByAbort.insert(profile.id)
         }
         // For schedule-only, load AFTER the explicit manual attempt. RunAtLoad
@@ -3876,7 +3894,7 @@ final class SyncManager: ObservableObject {
                     continuation.resume()
                 }
                 do {
-                    try process.run()
+                    try launchSyncWriter(for: profile.id) { try process.run() }
                 } catch {
                     continuation.resume(throwing: error)
                 }

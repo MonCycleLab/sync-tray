@@ -1085,6 +1085,8 @@ enum ConfigSelfTest {
         }
         guard manual.contains("if trigger == \"manual\" { process.arguments?.append(\"--manual\") }"),
               manual.contains("defer {"), manual.contains("restoreDeferredAgent && !profile.syncOnLocalChanges"),
+              manual.contains("launchSyncWriter(for: profile.id) { try process.run() }"),
+              manual.contains("launchSyncWriter(for: profile.id, { setupService.loadAgent(for: profile) })"),
               production.contains("args: [SyncProfile.sharedScriptPath, configPath, \"--manual\"]"),
               recovery.contains("guard Self.scheduleRecoveryAllowed("),
               recovery.contains("failureAt: latestScheduleFailureAt[profile.id]"),

@@ -302,6 +302,30 @@ final class LogWatcher {
         recover(reason: "read_error")
     }
 
+    /// Establish the boundary immediately before an app-driven writer starts.
+    /// An empty file gives a writer recreating the log an inode the watcher can recognize.
+    func captureAppLaunchBoundary() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard discardAbortedRecords else { return }
+        var info = stat()
+        if fstatat(AT_FDCWD, logPath, &info, 0) != 0 && errno == ENOENT {
+            let directory = (logPath as NSString).deletingLastPathComponent
+            try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            let fd = open(logPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+            if fd >= 0 { close(fd) }
+        }
+        guard fstatat(AT_FDCWD, logPath, &info, 0) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            return
+        }
+        let snapshot = LogFileReader.Snapshot(size: UInt64(info.st_size), device: info.st_dev, inode: info.st_ino)
+        closeReader()
+        // Observe from the new boundary even when the previous inode has been replaced.
+        // Ordinary recovery applies the boundary before it emits any rows.
+        observed = snapshot
+        abortSnapshot = snapshot
+    }
+
     private func discardAbortBoundary(in snapshot: LogFileReader.Snapshot) throws {
         guard let reader else { throw CocoaError(.fileReadUnknown) }
         if let boundary = abortSnapshot,
