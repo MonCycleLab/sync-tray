@@ -259,6 +259,17 @@ jobs:
 
           tail -30 "$RUNNER_TEMP/xcodebuild.log"
 
+          if [ "$TRIAL_PR" = true ]; then
+            # The handwritten Debug plist omits the Launch Services keys.
+            # Supply them in the built product before testing and packaging it.
+            plist="$RUNNER_TEMP/DerivedData/Build/Products/Debug/SyncTray.app/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string SyncTray' \
+              -c 'Add :CFBundlePackageType string APPL' \
+              -c "Set :GitCommitSHA $(git rev-parse --short HEAD)" \
+              -c "Set :GitCommitSHAFull $(git rev-parse HEAD)" \
+              -c "Set :VCSRepositoryURL https://github.com/MonCycleLab/sync-tray" "$plist"
+          fi
+
       # SyncTray has no XCTest target (see the job comment above), so the
       # `#if DEBUG` ConfigSelfTest suite IS the test suite — round-trip,
       # migration, reconcile-delta, self-write, external-create, CLI and
@@ -326,7 +337,11 @@ jobs:
           ditto -x -k "$zip" "$extracted"
           diff -qr "$app" "$extracted/SyncTray.app"
           app="$extracted/SyncTray.app"
-          plutil -lint "$app/Contents/Info.plist"
+          plist="$app/Contents/Info.plist"
+          plutil -lint "$plist"
+          test "$(plutil -extract CFBundlePackageType raw "$plist")" = APPL
+          test "$(plutil -extract CFBundleExecutable raw "$plist")" = SyncTray
+          test "$(plutil -extract GitCommitSHAFull raw "$plist")" = "$(git rev-parse HEAD)"
           binary="$app/Contents/MacOS/SyncTray"
           test -x "$binary"
           file "$binary"
