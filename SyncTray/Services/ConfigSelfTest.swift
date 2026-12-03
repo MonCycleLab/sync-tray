@@ -10973,6 +10973,36 @@ enum ConfigSelfTest {
                 return report(name, slug, false, "(retry failed to resume from unsuccessful read)")
             }
 
+            let startup = directory.appendingPathComponent("startup.log")
+            let history = String(repeating: "x", count: LogFileReader.chunkSize) + "\ncontext only\n"
+            let json = #"{"level":"info","msg":"Copied (new)","object":"café.txt","time":"2026-12-02T12:00:00.000Z"}"#
+            let bytes = Data(json.utf8)
+            let split = bytes.firstIndex(of: 0xC3)! + 1
+            let original = Data(history.utf8) + bytes.prefix(split)
+            try original.write(to: startup)
+            let startupProbe = WatcherProbe()
+            var startupReads: [(UInt64, Int)] = []
+            let startupWatcher = LogWatcher(logPath: startup.path, observeFileEvents: false, recordRead: { offset, count in
+                startupReads.append((offset, count))
+                if startupReads.count == 1 { throw CocoaError(.fileReadUnknown) }
+            })
+            startupWatcher.delegate = startupProbe
+            startupWatcher.startWatching()
+            defer { startupWatcher.stopWatching() }
+            let suffix = bytes.dropFirst(split) + Data([10])
+            let startupWriter = try FileHandle(forWritingTo: startup)
+            try startupWriter.seekToEnd()
+            try startupWriter.write(contentsOf: suffix)
+            try startupWriter.close()
+            let windowOffset = UInt64(original.count - LogFileReader.chunkSize)
+            guard waitForLogFixture({ startupWatcher.readOffset == UInt64(original.count + suffix.count) }),
+                  startupProbe.lines == [json], startupReads.count == 3,
+                  startupReads[0].0 == windowOffset, startupReads[1].0 == windowOffset,
+                  startupReads[0].1 == LogFileReader.chunkSize, startupReads[1].1 == LogFileReader.chunkSize,
+                  startupReads[2].0 == UInt64(original.count) else {
+                return report(name, slug, false, "(startup retry changed its snapshot, replayed history, or lost split JSON)")
+            }
+
             // With no filesystem events, a real active poll must find the append.
             watcher.setActivelySyncing(true)
             let next = try FileHandle(forWritingTo: file)

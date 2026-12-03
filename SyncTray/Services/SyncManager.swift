@@ -647,8 +647,18 @@ final class SyncManager: ObservableObject {
         let file = directory.appendingPathComponent("abort.log")
         try Data().write(to: file)
         var suppressionDuringRead: [Bool] = []
-        let watcher = LogWatcher(logPath: file.path, recordRead: { _, _ in
+        var fourthChunkFailed = false
+        var fourthChunkAttempts = 0
+        let failedOffset = UInt64(3 * LogFileReader.chunkSize)
+        let watcher = LogWatcher(logPath: file.path, recordRead: { offset, _ in
             suppressionDuringRead.append(manager.isAborting(for: id))
+            if offset == failedOffset {
+                fourthChunkAttempts += 1
+                if !fourthChunkFailed {
+                    fourthChunkFailed = true
+                    throw CocoaError(.fileReadUnknown)
+                }
+            }
         })
         watcher.delegate = manager
         watcher.startWatching()
@@ -666,14 +676,40 @@ final class SyncManager: ObservableObject {
         try writer.write(contentsOf: oldRun)
         manager.abortingProfiles.insert(id)
         manager.profileStates[id] = .syncing
-        let start = ProcessInfo.processInfo.systemUptime
-        manager.finishAbort(for: profile, outcome: "self-test")
-        let abortMilliseconds = (ProcessInfo.processInfo.systemUptime - start) * 1000
-        guard watcher.readOffset == UInt64(oldRun.count), suppressionDuringRead.count == 4,
-              suppressionDuringRead.allSatisfy({ $0 }), alerts.isEmpty,
-              manager.profileErrors[id] == nil, manager.profileStates[id] == .idle,
-              !manager.isAborting(for: id) else { return "abort did not consume four batches under suppression" }
-        print("AC-LM10 synchronous finishAbort drained \(oldRun.count) bytes in \(Int(abortMilliseconds)) ms")
+        var settledOffset: UInt64?
+        let task = Task {
+            await manager.finishAbort(for: profile, outcome: "self-test")
+            settledOffset = watcher.readOffset
+        }
+        defer {
+            if settledOffset == nil {
+                watcher.stopWatching()
+                manager.logWatchers[id] = nil
+                task.cancel()
+            }
+        }
+        func waitFor(_ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(6)
+            while !predicate() && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            return predicate()
+        }
+        guard waitFor({ fourthChunkFailed }), watcher.readOffset == failedOffset,
+              manager.isAborting(for: id), alerts.isEmpty,
+              !manager.canStartRun(for: profile),
+              manager.beginExclusiveRun(for: profile, source: .unlockAndResync) == nil else {
+            return "failed fourth chunk released abort ownership or admitted a new run"
+        }
+        let afterBoundary = Data("appended after captured EOF\n".utf8)
+        try writer.write(contentsOf: afterBoundary)
+        guard waitFor({ settledOffset != nil }), settledOffset == UInt64(oldRun.count), fourthChunkAttempts == 2,
+              suppressionDuringRead.prefix(5).count == 5, suppressionDuringRead.prefix(5).allSatisfy({ $0 }),
+              alerts.isEmpty, manager.profileErrors[id] == nil, manager.profileStates[id] == .idle,
+              !manager.isAborting(for: id) else {
+            return "abort retry did not drain the original EOF under suppression"
+        }
+        print("AC-LM10 abort retry held ownership and drained captured EOF at byte \(oldRun.count)")
 
         // A live ownership token distinguishes the next start from a trailing marker
         // without writing lock files or launching rclone in the test.
@@ -687,7 +723,7 @@ final class SyncManager: ObservableObject {
         let newRun = Data(("2026-12-02 12:01:00 - Starting bisync\n" + failure).utf8)
         try writer.write(contentsOf: newRun)
         watcher.readPendingLines()
-        guard watcher.readOffset == UInt64(oldRun.count + newRun.count), alerts.count == 1,
+        guard watcher.readOffset == UInt64(oldRun.count + afterBoundary.count + newRun.count), alerts.count == 1,
               case .error = manager.profileStates[id] else { return "new run did not report its own failure exactly once" }
         return nil
     }
@@ -1882,6 +1918,7 @@ final class SyncManager: ObservableObject {
     /// Now — D6): the sync script takes its own atomic `noclobber` lock, so these
     /// paths only need to know whether it is safe to proceed, not a token to hold.
     func canStartRun(for profile: SyncProfile) -> Bool {
+        guard !isAborting(for: profile.id) else { return false }
         guard !exclusiveRunRegistry.isActive(profile.id) else { return false }
         let (runLock, sessionLock) = lockHolders(for: profile)
         if SyncRunLock.isLive(runLock, isAlive: SyncRunLock.processIsAlive) { return false }
@@ -2928,17 +2965,21 @@ final class SyncManager: ObservableObject {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
 
-        finishAbort(for: profile, outcome: outcome)
+        await finishAbort(for: profile, outcome: outcome)
     }
 
     /// Settle a profile after its abort: remove the run's leftover locks (stale-only), put
     /// the profile back at rest without an error, and close its telemetry span.
-    private func finishAbort(for profile: SyncProfile, outcome: String) {
+    private func finishAbort(for profile: SyncProfile, outcome: String) async {
         let profileId = profile.id
         // Handle every line the run wrote before it exited while the abort still counts as
         // in flight, so its "Bisync failed" / "context canceled" lines are read as the
         // abort's own — not left for the next file event to report as a failure.
-        logWatchers[profileId]?.readPendingLines()
+        while logWatchers[profileId]?.readPendingLines() == .retry {
+            // Keep the original abort task alive for callers awaiting a restart,
+            // and keep every start gate closed until the log boundary is resolved.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
         abortTasks.removeValue(forKey: profileId)
         abortingProfiles.remove(profileId)
         abortPhases.removeValue(forKey: profileId)

@@ -5,6 +5,12 @@ protocol LogWatcherDelegate: AnyObject {
 }
 
 final class LogWatcher {
+    enum DrainOutcome: Equatable {
+        case drained
+        case retry
+        case invalidated
+    }
+
     private var logPath: String
     var profileName = ""
     weak var delegate: LogWatcherDelegate?
@@ -17,6 +23,9 @@ final class LogWatcher {
     private var framer: LogFileReader.Framer?
     private var cursor: UInt64 = 0
     private var pendingEOF: UInt64?
+    private var startupSnapshot: LogFileReader.Snapshot?
+    private var abortSnapshot: LogFileReader.Snapshot?
+    private var isDrainingAbort = false
     private var drainScheduled = false
     private var retryScheduled = false
     private var isActivelySyncing = false
@@ -66,16 +75,8 @@ final class LogWatcher {
         // Initial context still arrives synchronously, before SyncManager registers
         // this watcher. The asynchronous catch-up delivers only later complete rows.
         do {
-            let opened = try openReader()
-            let length = Int(min(opened.size, UInt64(LogFileReader.chunkSize)))
-            if let reader, length > 0 {
-                let lower = opened.size - UInt64(length)
-                let bytes = try reader.read(at: lower, count: length)
-                var framing = reader.makeFramer(skipsFragment: lower > 0 && bytes.first != 10)
-                let lines = frame(bytes, using: &framing)
-                framer = framing
-                deliver(Array(lines.suffix(50)))
-            }
+            startupSnapshot = try openReader()
+            deliver(try readStartupContext())
             scheduleDrain()
         } catch {
             recover(reason: "read_error")
@@ -89,6 +90,9 @@ final class LogWatcher {
         pollTimer = nil
         closeReader()
         observed = nil
+        startupSnapshot = nil
+        abortSnapshot = nil
+        isDrainingAbort = false
         cursor = 0
         framer = nil
         drainScheduled = false
@@ -122,6 +126,7 @@ final class LogWatcher {
         } else {
             let skipsFragment = try readReplacementBoundary && snapshot.size > 0
                 && reader.read(at: snapshot.size - 1, count: 1).first != 10
+            startupSnapshot = nil
             cursor = snapshot.size
             framer = reader.makeFramer(skipsFragment: skipsFragment)
         }
@@ -149,7 +154,24 @@ final class LogWatcher {
         return snapshot
     }
 
+    private func readStartupContext() throws -> [String] {
+        guard let snapshot = startupSnapshot, let reader else { return [] }
+        let length = Int(min(snapshot.size, UInt64(LogFileReader.chunkSize)))
+        guard length > 0 else {
+            startupSnapshot = nil
+            return []
+        }
+        let lower = snapshot.size - UInt64(length)
+        let bytes = try reader.read(at: lower, count: length)
+        var framing = reader.makeFramer(skipsFragment: lower > 0 && bytes.first != 10)
+        let lines = frame(bytes, using: &framing)
+        framer = framing
+        startupSnapshot = nil
+        return Array(lines.suffix(50))
+    }
+
     private func resetFraming(_ reader: LogFileReader) {
+        startupSnapshot = nil
         cursor = 0
         framer = reader.makeFramer(skipsFragment: false)
         pendingEOF = nil
@@ -186,14 +208,14 @@ final class LogWatcher {
     }
 
     private func scheduleDrain(fromPoll: Bool = false) {
-        guard !drainScheduled, !retryScheduled else { return }
+        guard !drainScheduled, !retryScheduled, !isDrainingAbort else { return }
         drainScheduled = true
         let token = generation
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == token else { return }
             self.drainScheduled = false
             // A synchronous abort drain may have entered recovery since scheduling this turn.
-            guard !self.retryScheduled else { return }
+            guard !self.retryScheduled, !self.isDrainingAbort else { return }
             self.readTurn(token: token, fromPoll: fromPoll)
         }
     }
@@ -201,6 +223,13 @@ final class LogWatcher {
     private func readTurn(token: UUID, fromPoll: Bool) {
         do {
             let snapshot = try observe()
+            if startupSnapshot != nil {
+                // The manager is registered now. Recover only framing, never deliver
+                // historical complete records as live events.
+                _ = try readStartupContext()
+                scheduleDrain()
+                return
+            }
             if fromPoll && pendingEOF == nil && cursor < snapshot.size {
                 TelemetryService.shared.recordLogWatcherRecovery(
                     reason: "missed_bytes", profileName: profileName, missedBytes: snapshot.size - cursor
@@ -217,21 +246,52 @@ final class LogWatcher {
         }
     }
 
-    /// Drain a fixed EOF synchronously while SyncManager's abort suppression still applies.
-    /// Any scheduled ordinary continuation retains its ownership and observes the new cursor.
-    func readPendingLines() {
+    /// Drain a fixed EOF synchronously while SyncManager owns the abort.
+    /// An I/O failure keeps ordinary delivery blocked until the boundary is resolved.
+    @discardableResult
+    func readPendingLines() -> DrainOutcome {
         dispatchPrecondition(condition: .onQueue(.main))
-        guard pollTimer != nil else { return }
+        guard pollTimer != nil else { return .invalidated }
+        isDrainingAbort = true
         let token = generation
         do {
-            let end = try observe().size
-            while generation == token && cursor < end {
-                try readBatch(to: end)
+            let snapshot = try observe()
+            let boundary = abortSnapshot ?? snapshot
+            abortSnapshot = boundary
+            if snapshot.device != boundary.device || snapshot.inode != boundary.inode || snapshot.size < boundary.size {
+                // The old snapshot can no longer be drained. Seek past the current
+                // contents so they cannot later be delivered under a new run.
+                if let reader { try skipCurrentContents(snapshot, reader: reader) }
+                SyncTraySettings.debugLog("Abort log drain invalidated for \(profileName)")
+                endAbortDrain()
+                return .invalidated
             }
-            if generation == token { pendingEOF = nil }
+            _ = try readStartupContext()
+            while generation == token && cursor < boundary.size {
+                try readBatch(to: boundary.size)
+            }
+            guard generation == token else { return .invalidated }
+            endAbortDrain()
+            return .drained
         } catch {
-            recover(reason: "read_error")
+            closeReader()
+            TelemetryService.shared.recordLogWatcherRecovery(reason: "read_error", profileName: profileName)
+            return .retry
         }
+    }
+
+    private func skipCurrentContents(_ snapshot: LogFileReader.Snapshot, reader: LogFileReader) throws {
+        let skipsFragment = try snapshot.size > 0 && reader.read(at: snapshot.size - 1, count: 1).first != 10
+        cursor = snapshot.size
+        startupSnapshot = nil
+        framer = reader.makeFramer(skipsFragment: skipsFragment)
+    }
+
+    private func endAbortDrain() {
+        abortSnapshot = nil
+        pendingEOF = nil
+        isDrainingAbort = false
+        scheduleDrain()
     }
 
     private func readBatch(to end: UInt64) throws {
