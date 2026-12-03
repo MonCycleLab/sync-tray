@@ -26,6 +26,7 @@ final class LogWatcher {
     private var startupSnapshot: LogFileReader.Snapshot?
     private var abortSnapshot: LogFileReader.Snapshot?
     private var isDrainingAbort = false
+    private var discardAbortedRecords = false
     private var drainScheduled = false
     private var retryScheduled = false
     private var isActivelySyncing = false
@@ -93,6 +94,7 @@ final class LogWatcher {
         startupSnapshot = nil
         abortSnapshot = nil
         isDrainingAbort = false
+        discardAbortedRecords = false
         cursor = 0
         framer = nil
         drainScheduled = false
@@ -172,6 +174,7 @@ final class LogWatcher {
 
     private func resetFraming(_ reader: LogFileReader) {
         startupSnapshot = nil
+        if discardAbortedRecords { abortSnapshot = nil }
         cursor = 0
         framer = reader.makeFramer(skipsFragment: false)
         pendingEOF = nil
@@ -223,6 +226,11 @@ final class LogWatcher {
     private func readTurn(token: UUID, fromPoll: Bool) {
         do {
             let snapshot = try observe()
+            if discardAbortedRecords {
+                try discardAbortBoundary(in: snapshot)
+                if cursor < snapshot.size { scheduleDrain() }
+                return
+            }
             if startupSnapshot != nil {
                 // The manager is registered now. Recover only framing, never deliver
                 // historical complete records as live events.
@@ -256,12 +264,13 @@ final class LogWatcher {
         let token = generation
         do {
             let snapshot = try observe()
+            if discardAbortedRecords { try discardAbortBoundary(in: snapshot) }
             let boundary = abortSnapshot ?? snapshot
             abortSnapshot = boundary
             if snapshot.device != boundary.device || snapshot.inode != boundary.inode || snapshot.size < boundary.size {
                 // The old snapshot can no longer be drained. Seek past the current
                 // contents so they cannot later be delivered under a new run.
-                if let reader { try skipCurrentContents(snapshot, reader: reader) }
+                if let reader { try skipContents(through: snapshot.size, reader: reader) }
                 SyncTraySettings.debugLog("Abort log drain invalidated for \(profileName)")
                 endAbortDrain()
                 return .invalidated
@@ -280,9 +289,37 @@ final class LogWatcher {
         }
     }
 
-    private func skipCurrentContents(_ snapshot: LogFileReader.Snapshot, reader: LogFileReader) throws {
-        let skipsFragment = try snapshot.size > 0 && reader.read(at: snapshot.size - 1, count: 1).first != 10
-        cursor = snapshot.size
+    /// Resume ordinary polling after abort recovery times out or is cancelled.
+    /// The first readable snapshot must resolve the old boundary before delivery.
+    func deferAbortDrain() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard pollTimer != nil else { return }
+        if !isDrainingAbort && !discardAbortedRecords {
+            abortSnapshot = try? observe()
+        }
+        isDrainingAbort = false
+        discardAbortedRecords = true
+        recover(reason: "read_error")
+    }
+
+    private func discardAbortBoundary(in snapshot: LogFileReader.Snapshot) throws {
+        guard let reader else { throw CocoaError(.fileReadUnknown) }
+        if let boundary = abortSnapshot,
+           boundary.device == snapshot.device, boundary.inode == snapshot.inode,
+           boundary.size <= snapshot.size {
+            // On the same file, preserve records appended after the captured EOF.
+            try skipContents(through: boundary.size, reader: reader)
+        } else {
+            // A missing or invalid cutoff leaves this snapshot's history ambiguous.
+            try skipContents(through: snapshot.size, reader: reader)
+        }
+        abortSnapshot = nil
+        discardAbortedRecords = false
+    }
+
+    private func skipContents(through offset: UInt64, reader: LogFileReader) throws {
+        let skipsFragment = try offset > 0 && reader.read(at: offset - 1, count: 1).first != 10
+        cursor = offset
         startupSnapshot = nil
         framer = reader.makeFramer(skipsFragment: skipsFragment)
     }

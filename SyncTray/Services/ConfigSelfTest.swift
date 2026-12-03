@@ -200,6 +200,7 @@ enum ConfigSelfTest {
             testBoundedLogWatcher,
             testLogWatcherRecovery,
             testLogWatcherAbortDrain,
+            testLogWatcherAbortAbandon,
             testLogWatcherCheckpoints,
             testSyncPathKind,
             testRemoteBackendType,
@@ -11054,6 +11055,25 @@ enum ConfigSelfTest {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
             let result = try SyncManager.testWatcherCheckpoints(store: store, directory: directory)
+            return report(name, slug, result == nil, result ?? "")
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testLogWatcherAbortAbandon() -> Bool {
+        let name = "AC-LM12", slug = "live-log-watcher-abort-abandon"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "synctray.selftest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return report(name, slug, false) }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
+            let result = try SyncManager.testWatcherAbortAbandon(store: store, directory: directory)
             return report(name, slug, result == nil, result ?? "")
         } catch {
             return report(name, slug, false, "(\(error))")

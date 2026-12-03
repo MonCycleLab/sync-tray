@@ -647,12 +647,13 @@ final class SyncManager: ObservableObject {
         let file = directory.appendingPathComponent("abort.log")
         try Data().write(to: file)
         var suppressionDuringRead: [Bool] = []
+        var injectFailure = false
         var fourthChunkFailed = false
         var fourthChunkAttempts = 0
         let failedOffset = UInt64(3 * LogFileReader.chunkSize)
         let watcher = LogWatcher(logPath: file.path, recordRead: { offset, _ in
             suppressionDuringRead.append(manager.isAborting(for: id))
-            if offset == failedOffset {
+            if injectFailure && offset == failedOffset {
                 fourthChunkAttempts += 1
                 if !fourthChunkFailed {
                     fourthChunkFailed = true
@@ -673,6 +674,27 @@ final class SyncManager: ObservableObject {
         let oldRun = Data((filler + failure).utf8)
         let writer = try FileHandle(forWritingTo: file)
         defer { try? writer.close() }
+        try writer.write(contentsOf: oldRun)
+        manager.abortingProfiles.insert(id)
+        manager.profileStates[id] = .syncing
+        let started = ContinuousClock.now
+        guard watcher.readPendingLines() == .drained else { return "normal abort drain failed" }
+        let elapsed = started.duration(to: .now)
+        let milliseconds = Double(elapsed.components.seconds) * 1000
+            + Double(elapsed.components.attoseconds) / 1e15
+        guard watcher.readOffset == UInt64(oldRun.count), suppressionDuringRead.count == 4,
+              suppressionDuringRead.allSatisfy({ $0 }), alerts.isEmpty else {
+            return "normal abort did not drain four batches synchronously"
+        }
+        print("AC-LM10 normal synchronous abort drain: \(oldRun.count) bytes, \(String(format: "%.2f", milliseconds)) ms")
+
+        // Begin the transient-failure case on the same watcher after reinitializing the file.
+        watcher.stopWatching()
+        try writer.truncate(atOffset: 0)
+        try writer.seek(toOffset: 0)
+        watcher.startWatching()
+        suppressionDuringRead.removeAll()
+        injectFailure = true
         try writer.write(contentsOf: oldRun)
         manager.abortingProfiles.insert(id)
         manager.profileStates[id] = .syncing
@@ -725,6 +747,98 @@ final class SyncManager: ObservableObject {
         watcher.readPendingLines()
         guard watcher.readOffset == UInt64(oldRun.count + afterBoundary.count + newRun.count), alerts.count == 1,
               case .error = manager.profileStates[id] else { return "new run did not report its own failure exactly once" }
+        return nil
+    }
+
+    static func testWatcherAbortAbandon(store: ProfileStore, directory: URL) throws -> String? {
+        for scenario in ["persistent read failure", "cancelled sleep", "missing path"] {
+            var alerts: [String] = []
+            let notifications = NotificationService(testSubmit: { alerts.append($0.content.body) })
+            let manager = SyncManager(testingWith: store, notifications: notifications)
+            let profile = SyncProfile(name: scenario, localSyncPath: directory.path)
+            let id = profile.id
+            store.profiles = [profile]
+            let file = directory.appendingPathComponent("recover.log")
+            let hidden = directory.appendingPathComponent("hidden.log")
+            try Data().write(to: file, options: .atomic)
+            var failReads = true
+            var waits = 0
+            var settled = false
+            let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
+                if failReads { throw CocoaError(.fileReadUnknown) }
+            })
+            watcher.delegate = manager
+            watcher.startWatching()
+            manager.logWatchers[id] = watcher
+            defer {
+                watcher.stopWatching()
+                manager.logWatchers[id] = nil
+            }
+
+            let old = "2026-12-02 12:00:00 - Bisync failed with exit code 1\n"
+            let new = "2026-12-02 12:01:00 - Starting bisync\n"
+                + "2026-12-02 12:02:00 - Bisync failed with exit code 2\n"
+            try Data(old.utf8).write(to: file)
+            if scenario == "missing path" { try FileManager.default.moveItem(at: file, to: hidden) }
+            manager.abortingProfiles.insert(id)
+            manager.profileStates[id] = .syncing
+            let task = Task {
+                await manager.finishAbort(for: profile, outcome: "self-test", waitForLogRetry: {
+                    waits += 1
+                    if scenario == "cancelled sleep" { try await Task.sleep(nanoseconds: 60_000_000_000) }
+                })
+                settled = true
+            }
+            manager.abortTasks[id] = task
+            defer { task.cancel() }
+            func waitFor(_ predicate: () -> Bool) -> Bool {
+                let deadline = Date().addingTimeInterval(5)
+                while !predicate() && Date() < deadline {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                }
+                return predicate()
+            }
+
+            if scenario == "cancelled sleep" {
+                guard waitFor({ waits == 1 }), manager.isAborting(for: id) else {
+                    return "abort did not reach its cancellable wait"
+                }
+                task.cancel()
+            }
+            guard waitFor({ settled }), waits == (scenario == "cancelled sleep" ? 1 : 3),
+                  !manager.isAborting(for: id), manager.abortTasks[id] == nil,
+                  manager.canStartRun(for: profile), manager.profileStates[id] == .idle, alerts.isEmpty else {
+                return "\(scenario) did not release stopping or restart gates"
+            }
+            guard case .granted(let token) = manager.exclusiveRunRegistry.begin(
+                profileId: id, source: .unlockAndResync, runLock: .none, sessionLock: .none,
+                isAlive: { _ in false }, now: Date(), placeholder: "self-test"
+            ) else { return "\(scenario) could not mark the new run live" }
+            defer { manager.exclusiveRunRegistry.end(token) }
+            // Clear ordinary suppression as the real app-initiated start does. The
+            // watcher must still fence the unread old failure independently.
+            manager.abortSuppressUntil[id] = nil
+            failReads = false
+            if scenario == "missing path" {
+                try FileManager.default.moveItem(at: hidden, to: file)
+                guard waitFor({ watcher.readOffset == UInt64(old.utf8.count) }), alerts.isEmpty else {
+                    return "missing-path recovery replayed ambiguous history"
+                }
+            }
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data(new.utf8))
+            // For the two readable snapshots, both runs are present on disk before
+            // the watcher retries. Missing-path recovery has already fenced its file.
+            watcher.setActivelySyncing(true)
+            let end = UInt64(old.utf8.count + new.utf8.count)
+            guard waitFor({ watcher.readOffset == end }), alerts.count == 1,
+                  manager.profileStates[id] == .error("Exit code 2") else {
+                return "\(scenario) did not report only the new run's failure"
+            }
+            print("AC-LM12 \(scenario) released abort ownership after \(waits) waits and fenced the old failure")
+        }
         return nil
     }
 
@@ -2970,15 +3084,34 @@ final class SyncManager: ObservableObject {
 
     /// Settle a profile after its abort: remove the run's leftover locks (stale-only), put
     /// the profile back at rest without an error, and close its telemetry span.
-    private func finishAbort(for profile: SyncProfile, outcome: String) async {
+    private func finishAbort(
+        for profile: SyncProfile, outcome: String,
+        waitForLogRetry: () async throws -> Void = { try await Task.sleep(nanoseconds: 1_000_000_000) }
+    ) async {
         let profileId = profile.id
         // Handle every line the run wrote before it exited while the abort still counts as
         // in flight, so its "Bisync failed" / "context canceled" lines are read as the
         // abort's own — not left for the next file event to report as a failure.
-        while logWatchers[profileId]?.readPendingLines() == .retry {
-            // Keep the original abort task alive for callers awaiting a restart,
-            // and keep every start gate closed until the log boundary is resolved.
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let deadline = ContinuousClock.now + .seconds(3)
+        var retriesRemaining = 3
+        do {
+            try Task.checkCancellation()
+            while logWatchers[profileId]?.readPendingLines() == .retry {
+                guard retriesRemaining > 0, ContinuousClock.now < deadline else {
+                    logWatchers[profileId]?.deferAbortDrain()
+                    break
+                }
+                retriesRemaining -= 1
+                try await waitForLogRetry()
+                try Task.checkCancellation()
+                if ContinuousClock.now > deadline {
+                    logWatchers[profileId]?.deferAbortDrain()
+                    break
+                }
+            }
+        } catch {
+            // Transfer the unread boundary to the watcher before releasing abort ownership.
+            logWatchers[profileId]?.deferAbortDrain()
         }
         abortTasks.removeValue(forKey: profileId)
         abortingProfiles.remove(profileId)
