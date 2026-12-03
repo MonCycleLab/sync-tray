@@ -195,6 +195,7 @@ enum ConfigSelfTest {
             testExternalCompletionFencing,
             testDuplicateProfileStartup,
             testDetailLogSnapshotInvalidation,
+            testBoundedChangeRetention,
             testSyncPathKind,
             testRemoteBackendType,
             testSyncProgressAttributes,
@@ -10802,6 +10803,17 @@ enum ConfigSelfTest {
         } catch {
             return report(name, slug, false, "(\(error))")
         }
+    }
+
+    private static func testBoundedChangeRetention() -> Bool {
+        let name = "AC-LM6", slug = "bounded-change-retention"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "synctray.selftest." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { return report(name, slug, false) }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProfileStore(profilesDirectory: directory.path, defaults: defaults)
+        let failure = SyncManager.testBoundedChangeRetention(store: store)
+        return report(name, slug, failure == nil, failure ?? "")
     }
 
     // MARK: - AC-TS10 — a failed mount is classified from its own attempt's log, with its stage

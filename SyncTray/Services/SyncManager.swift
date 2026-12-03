@@ -411,7 +411,7 @@ final class SyncManager: ObservableObject {
     // and cleared by the `.syncStarted` handler to attribute `sync.trigger`. Absent = scheduled.
     private var pendingSyncTrigger: [UUID: String] = [:]
     private let logParser = LogParser()
-    private let notificationService = NotificationService.shared
+    private let notificationService: NotificationService
     private let setupService = SyncSetupService.shared
     private let cacheService = VFSCacheService.shared
 
@@ -432,7 +432,7 @@ final class SyncManager: ObservableObject {
     // Probes are 120s apart, so 3 in a row means ~6 minutes of stable primary.
     private let primaryRecoveryRequiredStreak = 3
     private var workspaceObserver: NSObjectProtocol?
-    private var currentSyncChanges: [UUID: [FileChange]] = [:]
+    private var currentSyncChangeCounts: [UUID: Int] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     // MARK: - FinderSync IPC Constants
@@ -549,6 +549,7 @@ final class SyncManager: ObservableObject {
 
     init(profileStore: ProfileStore? = nil) {
         self.profileStore = profileStore ?? ProfileStore()
+        notificationService = .shared
         setupWorkspaceObserver()
         setupProfileObserver()
         cleanupStaleLockFiles()
@@ -589,12 +590,144 @@ final class SyncManager: ObservableObject {
     }
 
     #if DEBUG
-    private init(testingExternalCompletionWith store: ProfileStore) {
+    private init(testingWith store: ProfileStore, notifications: NotificationService = .shared) {
         profileStore = store
+        notificationService = notifications
+    }
+
+    static func testBoundedChangeRetention(store: ProfileStore) -> String? {
+        var notices: [(title: String, body: String, path: String?, profileId: String?)] = []
+        let notifications = NotificationService(testSubmit: { request in
+            let content = request.content
+            notices.append((content.title, content.body, content.userInfo["directoryPath"] as? String,
+                            content.userInfo["profileId"] as? String))
+        })
+        let manager = SyncManager(testingWith: store, notifications: notifications)
+        let main = SyncProfile(name: "First", localSyncPath: "/fixture/first")
+        var other = SyncProfile(name: "Second", localSyncPath: "/fixture/second")
+        store.profiles = [main, other]
+        defer { notifications.removeState(forProfilesOutside: []) }
+        let now = Date()
+        func emit(_ type: ParsedLogEvent.EventType, for profile: SyncProfile) {
+            manager.processLogEvent(ParsedLogEvent(timestamp: now, type: type, rawLine: ""), profileId: profile.id)
+        }
+        func change(_ path: String, for profile: SyncProfile) {
+            emit(.fileChange(FileChange(timestamp: now, path: path, operation: .copied)), for: profile)
+        }
+        func pending(_ profile: SyncProfile) -> (count: Int, samples: [String], fireDate: Date?) {
+            notifications.pendingChangeState(for: profile.id)
+        }
+        func clean(_ profile: SyncProfile) -> Bool {
+            pending(profile).count == 0 && pending(profile).fireDate == nil
+        }
+
+        emit(.syncCompleted, for: main)
+        guard notices.isEmpty, clean(main) else { return "zero changes emitted a notice" }
+
+        // Count from the first accepted event even if no start marker was seen.
+        change("nested/file-1", for: main)
+        guard let firstDeadline = pending(main).fireDate else { return "first batch timer missing" }
+        change("second/keep", for: other)
+        let otherDeadline = pending(other).fireDate
+        for index in 2...100_000 {
+            change("nested/file-\(index)", for: main)
+        }
+        change("nested/.DS_Store", for: main)
+        let largeBatch = pending(main)
+        guard manager.currentSyncChangeCounts[main.id] == 100_000, largeBatch.count == 100_000,
+              largeBatch.samples == ["nested/file-1", "nested/file-2", "nested/file-3"],
+              manager.recentChanges.map(\.path) == (99_981...100_000).reversed().map({ "nested/file-\($0)" }),
+              let latestDeadline = largeBatch.fireDate, latestDeadline > firstDeadline,
+              latestDeadline.timeIntervalSinceNow > 1.5, notices.isEmpty,
+              manager.currentSyncChangeCounts[other.id] == 1, pending(other).count == 1,
+              pending(other).fireDate == otherDeadline else {
+            return "continuous traffic lost a change, exceeded retention, or moved another profile's timer"
+        }
+
+        emit(.syncCompleted, for: main)
+        guard notices.count == 1, notices.last?.body == "100000 files synced",
+              notices.last?.path == "/fixture/first/nested",
+              notices.last?.profileId == main.id.uuidString, notices.last?.title == "SyncTray: First",
+              manager.currentSyncChangeCounts[main.id] == nil, clean(main), pending(other).count == 1 else {
+            return "completion failed to flush exactly the active profile's large batch"
+        }
+
+        emit(.syncStarted, for: other)
+        guard manager.currentSyncChangeCounts[other.id] == 0, clean(other) else {
+            return "start did not reset count, samples, and timer"
+        }
+        for size in [1, 3, 4] {
+            for index in 1...size {
+                let operation: FileChange.Operation = index == 2 ? .deleted : .copied
+                let directory = index == 1 ? "first" : "later"
+                let root = index == 1 ? "/original" : "/changed"
+                notifications.notifyFileChange(
+                    FileChange(timestamp: now, path: "\(directory)/item-\(index)", operation: operation),
+                    profileId: main.id, syncDirectoryPath: root
+                )
+            }
+            let previous = notices.count
+            notifications.notifySyncCompleted(changesCount: 0, profileId: main.id, profileName: main.name,
+                                              syncDirectoryPath: "/completion")
+            let expected: String
+            switch size {
+            case 1: expected = "Copied: item-1"
+            case 3: expected = "Copied: item-1\nDeleted: item-2\nCopied: item-3"
+            default: expected = "4 files synced"
+            }
+            guard notices.count == previous + 1, notices.last?.body == expected,
+                  notices.last?.path == "/original/first", clean(main) else {
+                return "unexpected body, first directory, or timer after flushing \(size) changes"
+            }
+        }
+
+        // A mute applied mid-batch is honored when the run ends.
+        change("pending", for: other)
+        other.isMuted = true
+        store.profiles = [main, other]
+        change("muted", for: other)
+        guard manager.currentSyncChangeCounts[other.id] == 2, pending(other).count == 1 else {
+            return "mute affected the run count or enqueued a muted change"
+        }
+        let beforeMutedCompletion = notices.count
+        emit(.syncCompleted, for: other)
+        guard clean(other), manager.currentSyncChangeCounts[other.id] == nil,
+              notices.count == beforeMutedCompletion else { return "muted completion emitted a notice" }
+
+        change("timer/idle", for: main)
+        let timerDeadline = Date().addingTimeInterval(5)
+        while notices.count == beforeMutedCompletion && Date() < timerDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard notices.count == beforeMutedCompletion + 1, notices.last?.title == "SyncTray",
+              notices.last?.body == "Copied: idle", notices.last?.path == "/fixture/first/timer",
+              clean(main), manager.currentSyncChangeCounts[main.id] == 1 else {
+            return "idle debounce did not flush the batch independently of the run count"
+        }
+        let afterTimer = notices.count
+        emit(.syncCompleted, for: main)
+        guard notices.count == afterTimer else { return "completion repeated an already delivered batch" }
+
+        for error in ["all files were changed", "fixture disk I/O error"] {
+            change("failure/file", for: main)
+            emit(.syncFailed(exitCode: 1, message: error), for: main)
+            guard manager.currentSyncChangeCounts[main.id] == nil, pending(main).count == 1 else {
+                return "failure did not reset the run count while preserving the pending batch"
+            }
+            emit(.syncStarted, for: main)
+            guard clean(main) else { return "new run kept a failed run's pending batch" }
+        }
+
+        change("remove/me", for: main)
+        change("keep/count", for: other)
+        manager.startWatchingAllProfiles(profiles: [other])
+        guard manager.currentSyncChangeCounts[main.id] == nil, clean(main),
+              manager.currentSyncChangeCounts[other.id] == 1 else { return "removal leaked profile state" }
+        return nil
     }
 
     static func testDuplicateProfileStartup(store: ProfileStore, logPath: String) -> Bool {
-        let manager = SyncManager(testingExternalCompletionWith: store)
+        let manager = SyncManager(testingWith: store)
         guard store.enabledProfiles.count == 2, let profile = store.enabledProfiles.first else { return false }
         manager.startWatchingAllProfiles(logPathForWatcher: { _ in logPath })
         return manager.logWatchers.count == 1 && manager.logWatchers[profile.id]?.profileName == profile.name
@@ -602,7 +735,7 @@ final class SyncManager: ObservableObject {
 
     /// Exercise the same poller consumption and publication with controlled ordering.
     static func testExternalCompletionRace(store: ProfileStore, fixturePath: String) -> String? {
-        let manager = SyncManager(testingExternalCompletionWith: store)
+        let manager = SyncManager(testingWith: store)
         let first = SyncProfile(name: "S1 first", syncOnLocalChanges: false, isEnabled: true, isMuted: true)
         let other = SyncProfile(name: "S1 second", syncOnLocalChanges: false, isEnabled: true, isMuted: true)
         store.profiles = [first, other]
@@ -2740,7 +2873,7 @@ final class SyncManager: ObservableObject {
         profileProgress[profileId] = nil
         profileErrors[profileId] = nil
         lastSeenErrorMessage[profileId] = nil
-        currentSyncChanges[profileId] = nil
+        currentSyncChangeCounts[profileId] = nil
         syncStartTimes[profileId] = nil
         checkPhaseStartTimes.removeValue(forKey: profileId)
         checkPhaseReported.remove(profileId)
@@ -3069,9 +3202,16 @@ final class SyncManager: ObservableObject {
     private func startWatchingAllProfiles(
         profiles: [SyncProfile]? = nil, logPathForWatcher: (SyncProfile) -> String = { $0.logPath }
     ) {
+        let profiles = profiles ?? profileStore.profiles
+        let remaining = Set(profiles.map(\.id))
+        for id in currentSyncChangeCounts.keys where !remaining.contains(id) {
+            currentSyncChangeCounts[id] = nil
+        }
+        notificationService.removeState(forProfilesOutside: remaining)
+
         // Disk profiles are sorted by filename and can include copies with the same UUID.
         var enabledProfileIds: Set<UUID> = []
-        let enabledProfiles = (profiles ?? profileStore.profiles).filter {
+        let enabledProfiles = profiles.filter {
             $0.isEnabled && enabledProfileIds.insert($0.id).inserted
         }
         let watchedProfileIds = Set(enabledProfiles.filter { $0.syncOnLocalChanges && !$0.isMountMode }.map { $0.id })
@@ -3505,7 +3645,7 @@ final class SyncManager: ObservableObject {
             }
             lastCheckSyncMismatch[profileId] = nil
             profileProgress[profileId] = nil  // Reset progress for new sync
-            currentSyncChanges[profileId] = []
+            currentSyncChangeCounts[profileId] = 0
             syncStartTimes[profileId] = Date()  // Record start time for duration tracking
             checkPhaseStartTimes.removeValue(forKey: profileId)  // Reset check phase tracking
             checkPhaseReported.remove(profileId)
@@ -3556,7 +3696,7 @@ final class SyncManager: ObservableObject {
                 autoFixRecurrences[profileId] = nil
                 autoFixGaveUpRecurring.remove(profileId)
             }
-            let changesCount = currentSyncChanges[profileId]?.count ?? 0
+            let changesCount = currentSyncChangeCounts[profileId] ?? 0
             // Report telemetry for successful sync
             let completedDuration = syncStartTimes[profileId].map { Date().timeIntervalSince($0) } ?? 0
             syncStartTimes[profileId] = nil
@@ -3578,7 +3718,7 @@ final class SyncManager: ObservableObject {
                 // Still clean up pending state even when muted
                 notificationService.clearPendingChanges(for: profileId)
             }
-            currentSyncChanges[profileId] = nil
+            currentSyncChangeCounts[profileId] = nil
             // The run just ended — apply any reinstall an external edit deferred while
             // it was live (review finding).
             retryPendingExternalReinstallIfNeeded(for: profileId)
@@ -3598,7 +3738,7 @@ final class SyncManager: ObservableObject {
                 SyncTraySettings.debugLog("Ignoring syncFailed (exit \(exitCode)) for '\(profileName)': the run was aborted or paused")
                 profileProgress[profileId] = nil
                 lastSeenErrorMessage[profileId] = nil
-                currentSyncChanges[profileId] = nil
+                currentSyncChangeCounts[profileId] = nil
                 syncStartTimes[profileId] = nil
                 logWatchers[profileId]?.setActivelySyncing(false)
                 // A failure the run recorded before the stop (held for its exit code) gets the
@@ -3650,7 +3790,7 @@ final class SyncManager: ObservableObject {
                 lastSeenErrorMessage[profileId] = nil
                 syncStartTimes[profileId] = nil
                 logWatchers[profileId]?.setActivelySyncing(false)  // Reduce polling frequency
-                currentSyncChanges[profileId] = nil  // Only clear this profile's changes
+                currentSyncChangeCounts[profileId] = nil  // Only clear this profile's changes
                 // Reset to idle since this isn't a real error
                 profileStates[profileId] = .idle
                 // The run just ended (cosmetic non-error) — apply any deferred reinstall.
@@ -3720,7 +3860,7 @@ final class SyncManager: ObservableObject {
                 profileName: profileName,
                 mode: profile?.syncMode ?? .bisync,
                 duration: failedDuration,
-                filesChanged: currentSyncChanges[profileId]?.count ?? 0,
+                filesChanged: currentSyncChangeCounts[profileId] ?? 0,
                 exitCode: statedExitCode,
                 errorMessage: profileErrors[profileId] ?? message,
                 localSyncPath: profile?.localSyncPath
@@ -3769,7 +3909,7 @@ final class SyncManager: ObservableObject {
                     profileName: profile?.name
                 )
             }
-            currentSyncChanges[profileId] = nil
+            currentSyncChangeCounts[profileId] = nil
 
             // The backoff counter (autoFixAttempts) and suppression (autoFixSuppressed) still
             // apply unchanged. The exclusive-run registry is not touched here (D1) — only the
@@ -3913,10 +4053,7 @@ final class SyncManager: ObservableObject {
         case .fileChange(var change):
             guard !change.isMacMetadata else { break }
             change.profileName = profileName
-            if currentSyncChanges[profileId] == nil {
-                currentSyncChanges[profileId] = []
-            }
-            currentSyncChanges[profileId]?.append(change)
+            currentSyncChangeCounts[profileId, default: 0] += 1
             addRecentChange(change)
             TelemetryService.shared.recordFileOperation(
                 profileName: profileName,
