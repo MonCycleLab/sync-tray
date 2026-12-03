@@ -751,7 +751,8 @@ final class SyncManager: ObservableObject {
     }
 
     static func testWatcherAbortAbandon(store: ProfileStore, directory: URL) throws -> String? {
-        for scenario in ["persistent read failure", "cancelled sleep", "missing path", "external restart"] {
+        let directScenarios = ["direct runs", "replaced between launches", "truncated between launches"]
+        for scenario in ["persistent read failure", "cancelled sleep", "missing path", "external restart"] + directScenarios {
             var alerts: [String] = []
             let notifications = NotificationService(testSubmit: { alerts.append($0.content.body) })
             let manager = SyncManager(testingWith: store, notifications: notifications)
@@ -779,7 +780,7 @@ final class SyncManager: ObservableObject {
             let new = "2026-12-02 12:01:00 - Starting bisync\n"
                 + "2026-12-02 12:02:00 - Bisync failed with exit code 2\n"
             try Data(old.utf8).write(to: file)
-            let pathIsMissing = scenario == "missing path" || scenario == "external restart"
+            let pathIsMissing = scenario == "missing path" || scenario == "external restart" || scenario == "direct runs"
             if pathIsMissing { try FileManager.default.moveItem(at: file, to: hidden) }
             manager.abortingProfiles.insert(id)
             manager.profileStates[id] = .syncing
@@ -811,6 +812,58 @@ final class SyncManager: ObservableObject {
                   manager.canStartRun(for: profile), manager.profileStates[id] == .idle, alerts.isEmpty else {
                 return "\(scenario) did not release stopping or restart gates"
             }
+            if directScenarios.contains(scenario) {
+                let firstChange = "first-direct.txt"
+                let secondChange = "second-direct.txt"
+                func appendDirectRun(source: ExclusiveRunSource, change: String, succeeded: Bool) throws -> UInt64? {
+                    guard let token = manager.beginExclusiveRun(for: profile, source: source) else { return nil }
+                    defer {
+                        SyncRunLock.releaseIfOwned(path: profile.lockFilePath, ownTokens: [token.placeholder])
+                        manager.endExclusiveRun(token)
+                    }
+                    guard SyncRunLock.parseHolder(try String(contentsOfFile: profile.lockFilePath, encoding: .utf8))
+                            == .pid(getpid()) else { return nil }
+                    let record = #"{"level":"info","msg":"Copied (new)","object":"\#(change)","time":"2026-12-02T12:01:30.000Z"}"#
+                    let terminal = succeeded ? "Bisync completed successfully" : "Bisync failed with exit code 2"
+                    let batch = "2026-12-02 12:01:00 - Starting bisync\n"
+                        + record + "\n2026-12-02 12:02:00 - " + terminal + "\n"
+                    let writer = try FileHandle(forWritingTo: file)
+                    defer { try? writer.close() }
+                    try writer.seekToEnd()
+                    try writer.write(contentsOf: Data(batch.utf8))
+                    return try writer.offset()
+                }
+
+                guard try appendDirectRun(source: .forceSync, change: firstChange, succeeded: true) != nil,
+                      manager.canStartRun(for: profile) else {
+                    return "\(scenario) did not acquire and release the first run lock"
+                }
+                if scenario == "replaced between launches" {
+                    try Data(old.utf8).write(to: file, options: .atomic)
+                } else if scenario == "truncated between launches" {
+                    let truncating = try FileHandle(forWritingTo: file)
+                    defer { try? truncating.close() }
+                    try truncating.truncate(atOffset: 0)
+                }
+                guard let end = try appendDirectRun(source: scenario == "direct runs" ? .smartFix : .resync,
+                                                   change: secondChange, succeeded: false),
+                      manager.canStartRun(for: profile), manager.recentChanges.isEmpty, alerts.isEmpty else {
+                    return "\(scenario) did not finish both direct writers before recovery"
+                }
+                failReads = false
+                let expected = scenario == "direct runs" ? [secondChange, firstChange] : [secondChange]
+                let expectedAlerts = scenario == "direct runs"
+                    ? ["Copied: " + firstChange, "Sync failed: Exit code 2"]
+                    : ["Sync failed: Exit code 2"]
+                guard waitFor({ watcher.readOffset == end && manager.profileStates[id] == .error("Exit code 2") }),
+                      manager.recentChanges.map(\.path) == expected, alerts == expectedAlerts else {
+                    return "\(scenario) lost, duplicated, or reordered direct-run events"
+                }
+                print("AC-LM12 \(scenario) delivered \(expected.reversed().joined(separator: ", ")) through byte \(end)")
+                if pathIsMissing { try FileManager.default.removeItem(at: hidden) }
+                continue
+            }
+
             func writeNewRun() throws {
                 let writer = try FileHandle(forWritingTo: file)
                 defer { try? writer.close() }
@@ -2012,6 +2065,7 @@ final class SyncManager: ObservableObject {
             exclusiveRunRegistry.end(token)
             return nil
         }
+        logWatchers[profile.id]?.captureAppLaunchBoundary()
         // A new run: an earlier abort's trailing suppression must not hide its failures.
         abortSuppressUntil[profile.id] = nil
         // Nor may the last run's failure: Force Sync and the editor's resync log no start

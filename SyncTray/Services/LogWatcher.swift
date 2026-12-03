@@ -27,6 +27,7 @@ final class LogWatcher {
     private var abortSnapshot: LogFileReader.Snapshot?
     private var isDrainingAbort = false
     private var discardAbortedRecords = false
+    private var hasAppLaunchBoundary = false
     private var drainScheduled = false
     private var retryScheduled = false
     private var isActivelySyncing = false
@@ -95,6 +96,7 @@ final class LogWatcher {
         abortSnapshot = nil
         isDrainingAbort = false
         discardAbortedRecords = false
+        hasAppLaunchBoundary = false
         cursor = 0
         framer = nil
         drainScheduled = false
@@ -126,6 +128,10 @@ final class LogWatcher {
         if let previous = observed, previous.device == snapshot.device && previous.inode == snapshot.inode {
             if snapshot.size < previous.size { resetFraming(reader) }
         } else {
+            if discardAbortedRecords {
+                abortSnapshot = nil
+                hasAppLaunchBoundary = false
+            }
             let skipsFragment = try readReplacementBoundary && snapshot.size > 0
                 && reader.read(at: snapshot.size - 1, count: 1).first != 10
             startupSnapshot = nil
@@ -174,7 +180,10 @@ final class LogWatcher {
 
     private func resetFraming(_ reader: LogFileReader) {
         startupSnapshot = nil
-        if discardAbortedRecords { abortSnapshot = nil }
+        if discardAbortedRecords {
+            abortSnapshot = nil
+            hasAppLaunchBoundary = false
+        }
         cursor = 0
         framer = reader.makeFramer(skipsFragment: false)
         pendingEOF = nil
@@ -322,8 +331,16 @@ final class LogWatcher {
         closeReader()
         // Observe from the new boundary even when the previous inode has been replaced.
         // Ordinary recovery applies the boundary before it emits any rows.
+        // A later launch can finish before recovery. Keep the first launch's
+        // cutoff unless an observed replacement or shrink invalidates it.
+        let preservesEarlierLaunch = hasAppLaunchBoundary && observed.map {
+            $0.device == snapshot.device && $0.inode == snapshot.inode && $0.size <= snapshot.size
+        } == true
         observed = snapshot
-        abortSnapshot = snapshot
+        if !preservesEarlierLaunch {
+            abortSnapshot = snapshot
+            hasAppLaunchBoundary = true
+        }
     }
 
     private func discardAbortBoundary(in snapshot: LogFileReader.Snapshot) throws {
@@ -339,6 +356,7 @@ final class LogWatcher {
         }
         abortSnapshot = nil
         discardAbortedRecords = false
+        hasAppLaunchBoundary = false
     }
 
     private func skipContents(through offset: UInt64, reader: LogFileReader) throws {
