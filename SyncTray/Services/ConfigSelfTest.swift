@@ -197,6 +197,7 @@ enum ConfigSelfTest {
             testDuplicateProfileStartup,
             testDetailLogSnapshotInvalidation,
             testBoundedChangeRetention,
+            testMenuWindowAttachment,
             testBoundedLogWatcher,
             testLogWatcherRecovery,
             testLogWatcherAbortDrain,
@@ -10839,6 +10840,42 @@ enum ConfigSelfTest {
         return report(name, slug, failure == nil, failure ?? "")
     }
 
+    private static func testMenuWindowAttachment() -> Bool {
+        let name = "AC-LM13", slug = "menu-window-attachment"
+        let recent = RecentChangesStore(
+            now: { DispatchTime(uptimeNanoseconds: 1_000_000_000) },
+            schedule: { _, _ in DispatchWorkItem {} }
+        )
+        let first = FileChange(timestamp: Date(), path: "first", operation: .copied)
+        recent.accept(first)
+        var attachment = MenuWindowAttachment()
+        let old = attachment.begin()
+        attachment.invalidate()
+        attachment.ifCurrent(old) { recent.setPresented(true) }
+        guard recent.snapshot.isEmpty else {
+            return report(name, slug, false, "(deferred read reopened a dismantled menu)")
+        }
+
+        // Both generations can refer to the same hosting window.
+        let remounted = attachment.begin()
+        attachment.ifCurrent(old) { recent.setPresented(true) }
+        guard recent.snapshot.isEmpty else {
+            return report(name, slug, false, "(stale open interfered with rapid remount)")
+        }
+        attachment.ifCurrent(remounted) { recent.setPresented(true) }
+        guard recent.snapshot == [first] else {
+            return report(name, slug, false, "(current attachment did not open the menu)")
+        }
+        attachment.ifCurrent(old) { recent.setPresented(false) }
+        let second = FileChange(timestamp: Date(), path: "second", operation: .copied)
+        recent.accept(second)
+        recent.setPresented(true)
+        guard recent.snapshot == [first] else {
+            return report(name, slug, false, "(stale close reset the current presentation)")
+        }
+        return report(name, slug, true)
+    }
+
     private final class WatcherProbe: LogWatcherDelegate {
         var batches: [[String]] = []
         var onBatch: (([String]) -> Void)?
@@ -12788,7 +12825,7 @@ enum ConfigSelfTest {
         guard let caseRange = source.range(of: "case .fileChange(var change):"),
               let guardRange = source.range(of: "guard !change.isMacMetadata else { break }",
                                             range: caseRange.upperBound..<source.endIndex),
-              let recentRange = source.range(of: "addRecentChange(change)", range: caseRange.upperBound..<source.endIndex),
+              let recentRange = source.range(of: "recentChanges.accept(change)", range: caseRange.upperBound..<source.endIndex),
               guardRange.lowerBound < recentRange.lowerBound else {
             return report(name, slug, false, "(SyncManager no longer skips metadata before Recent Changes)")
         }

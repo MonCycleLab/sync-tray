@@ -135,6 +135,25 @@ struct FileChangeRow: View {
 }
 
 @MainActor
+struct MenuWindowAttachment {
+    private var generation: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    mutating func invalidate() {
+        generation &+= 1
+    }
+
+    func ifCurrent(_ attachment: UInt64, read: () -> Void) {
+        guard attachment == generation else { return }
+        read()
+    }
+}
+
+@MainActor
 private struct MenuWindowVisibility: NSViewRepresentable {
     let onChange: (Bool) -> Void
 
@@ -147,12 +166,14 @@ private struct MenuWindowVisibility: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: Probe, coordinator: ()) {
-        view.detach()
+        view.dismantle()
     }
 
     final class Probe: NSView {
         var onChange: (Bool) -> Void
         private var isPresented = false
+        private var isDismantled = false
+        private var attachment = MenuWindowAttachment()
 
         init(onChange: @escaping (Bool) -> Void) {
             self.onChange = onChange
@@ -172,7 +193,8 @@ private struct MenuWindowVisibility: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window else { return }
+            guard !isDismantled, let window else { return }
+            let mountedAttachment = attachment.begin()
             let notifications: [Notification.Name] = [
                 NSWindow.didChangeOcclusionStateNotification,
                 NSWindow.didBecomeKeyNotification,
@@ -188,11 +210,19 @@ private struct MenuWindowVisibility: NSViewRepresentable {
             // Recheck after the mount transaction, where state can be published.
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window, self.window === window else { return }
-                self.report(window.isVisible)
+                self.attachment.ifCurrent(mountedAttachment) {
+                    self.report(window.isVisible)
+                }
             }
         }
 
-        func detach() {
+        func dismantle() {
+            isDismantled = true
+            detach()
+        }
+
+        private func detach() {
+            attachment.invalidate()
             NotificationCenter.default.removeObserver(self)
             report(false)
         }
