@@ -11193,11 +11193,19 @@ enum ConfigSelfTest {
         let fresh = change.replacingOccurrences(of: "pending.txt", with: "fresh.txt")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            for mode in ["same inode", "replacement", "abort"] {
+            for mode in ["same inode", "replacement", "boundary retry", "abort"] {
                 let file = directory.appendingPathComponent(mode + ".log")
                 let moved = file.appendingPathExtension("rotated")
                 try Data().write(to: file)
-                let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, observeFramedRecords: true)
+                let boundaryAttempts = WatcherTestState(0)
+                let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, count in
+                    guard mode == "boundary retry", count == 1 else { return }
+                    let attempts = boundaryAttempts.withValue {
+                        $0 += 1
+                        return $0
+                    }
+                    if attempts == 1 { throw CocoaError(.fileReadUnknown) }
+                }, observeFramedRecords: true)
                 defer { watcher.stopWatching() }
                 let probe = WatcherProbe()
                 var wakes: [@MainActor () -> Void] = []
@@ -11236,8 +11244,10 @@ enum ConfigSelfTest {
                         return report(name, slug, false, "(abort delivered while the log path was absent)")
                     }
                 }
-                if mode == "replacement" {
-                    try Data().write(to: file)
+                let replaced = mode == "replacement" || mode == "boundary retry"
+                if replaced {
+                    let history = mode == "boundary retry" ? Data((terminal + "\n").utf8) : Data()
+                    try history.write(to: file)
                 } else {
                     try FileManager.default.moveItem(at: moved, to: file)
                 }
@@ -11252,13 +11262,16 @@ enum ConfigSelfTest {
                     }), probe.lines == (mode == "same inode" ? [change, terminal] : []) else {
                         return report(name, slug, false, "(\(mode) recovery lost or replayed staged events)")
                     }
+                    if mode == "boundary retry", boundaryAttempts.snapshot != 2 {
+                        return report(name, slug, false, "(replacement boundary was not retried exactly once)")
+                    }
                 }
                 let writer = try FileHandle(forWritingTo: file)
                 defer { try? writer.close() }
                 try writer.seekToEnd()
                 try writer.write(contentsOf: Data((fresh + "\n").utf8))
                 watcher.requestDrainForTest()
-                let expected = mode == "replacement" ? [fresh] : [change, terminal, fresh]
+                let expected = replaced ? [fresh] : [change, terminal, fresh]
                 guard waitForLogFixture({
                     while !wakes.isEmpty { wakes.removeFirst()() }
                     return probe.lines == expected

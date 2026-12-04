@@ -477,13 +477,15 @@ private final class WatcherReader: @unchecked Sendable {
         if let previous = observed, previous.device == snapshot.device && previous.inode == snapshot.inode {
             if snapshot.size < previous.size { resetFraming(reader) }
         } else {
+            let skipsFragment = try readReplacementBoundary && snapshot.size > 0
+                && reader.read(at: snapshot.size - 1, count: 1).first != 10
+            // A failed boundary read leaves the old epoch and staged batch
+            // recoverable. Install the replacement only after the read succeeds.
             epoch = UUID()
             if discardAbortedRecords {
                 abortSnapshot = nil
                 hasAppLaunchBoundary = false
             }
-            let skipsFragment = try readReplacementBoundary && snapshot.size > 0
-                && reader.read(at: snapshot.size - 1, count: 1).first != 10
             startupSnapshot = nil
             cursor = snapshot.size
             framer = reader.makeFramer(skipsFragment: skipsFragment)
@@ -710,6 +712,8 @@ private final class WatcherReader: @unchecked Sendable {
         pendingRead = nil
         mailbox?.clear()
         isDrainingAbort = false
+        // The retained snapshot is now a skip boundary for ordinary recovery.
+        abortEpoch = nil
         discardAbortedRecords = true
         recover(reason: "read_error")
     }
