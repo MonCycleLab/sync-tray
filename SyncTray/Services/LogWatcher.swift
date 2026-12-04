@@ -36,17 +36,20 @@ final class LogWatcher {
     #if DEBUG
     var holdDeliveryForTest: ((@escaping @MainActor () -> Void) -> Void)?
     var beforeAbortJoinForTest: (() -> Void)?
+    var beforeReadyClaimForTest: (() -> Void)?
     #endif
 
     init(
         logPath: String, observeFileEvents: Bool = true,
         recordRead: @escaping @Sendable (UInt64, Int) throws -> Void = { _, _ in },
         didCancelSource: @escaping @Sendable (Int32) -> Void = { _ in },
-        observeFramedRecords: Bool = false
+        observeFramedRecords: Bool = false,
+        didObservePostReadShrink: @escaping @Sendable () -> Void = {}
     ) {
         self.logPath = logPath
         reader = WatcherReader(observeFileEvents: observeFileEvents, recordRead: recordRead,
-                               didCancelSource: didCancelSource, observeFramedRecords: observeFramedRecords)
+                               didCancelSource: didCancelSource, observeFramedRecords: observeFramedRecords,
+                               didObservePostReadShrink: didObservePostReadShrink)
     }
 
     func updateLogPath(_ path: String) {
@@ -95,24 +98,29 @@ final class LogWatcher {
 
     private func takeReady(_ id: UUID, generation token: UUID) {
         guard generation == token, !drainingAbort, delivery == nil else { return }
-        if mailbox.isInvalid(id) {
+        #if DEBUG
+        beforeReadyClaimForTest?()
+        #endif
+        switch mailbox.claim(id) {
+        case .invalid:
             acknowledge(id, generation: token)
-            return
+        case .missing:
+            break
+        case .claimed(let batch):
+            delivery = (batch, 0)
+            deliverTurn(id, generation: token)
         }
-        guard let batch = mailbox.take(id) else { return }
-        delivery = (batch, 0)
-        deliverTurn(id, generation: token)
     }
 
     private func deliverTurn(_ id: UUID, generation token: UUID) {
         guard generation == token, !drainingAbort, let current = delivery, current.batch.id == id else { return }
-        if mailbox.isInvalid(id) {
-            delivery = nil
-            acknowledge(id, generation: token)
-            return
-        }
         let end = min(current.index + 128, current.batch.records.count)
         for index in current.index..<end {
+            guard mailbox.canClaimEvent(in: id) else {
+                delivery = nil
+                acknowledge(id, generation: token)
+                return
+            }
             delivery?.index = index + 1
             delegate?.logWatcher(self, didReceive: current.batch.records[index])
             guard generation == token, !drainingAbort, delivery?.batch.id == id else { return }
@@ -165,7 +173,7 @@ final class LogWatcher {
             guard applyAbortBatch(current.batch, startingAt: current.index, generation: token) else {
                 return .invalidated
             }
-        } else if let readyID, let batch = mailbox.take(readyID) {
+        } else if let readyID, case .claimed(let batch) = mailbox.claim(readyID) {
             guard applyAbortBatch(batch, startingAt: 0, generation: token) else { return .invalidated }
         }
 
@@ -230,40 +238,51 @@ final class LogWatcher {
 }
 
 private final class WatcherMailbox: @unchecked Sendable {
+    enum Claim {
+        case invalid
+        case claimed(LogWatcher.Batch)
+        case missing
+    }
+
     private let lock = NSLock()
     private var batch: LogWatcher.Batch?
+    private var activeBatchID: UUID?
     private var invalidBatchID: UUID?
 
     func stage(_ result: LogWatcher.Batch) {
         lock.withLock {
             precondition(batch == nil)
             invalidBatchID = nil
+            activeBatchID = result.id
             batch = result
         }
     }
 
-    func take(_ id: UUID) -> LogWatcher.Batch? {
+    func claim(_ id: UUID) -> Claim {
         lock.withLock {
-            guard batch?.id == id else { return nil }
+            if invalidBatchID == id { return .invalid }
+            guard let staged = batch, staged.id == id else { return .missing }
             defer { batch = nil }
-            return batch
+            return .claimed(staged)
         }
     }
 
     func invalidate(_ id: UUID) {
         lock.withLock {
+            guard activeBatchID == id else { return }
             if batch?.id == id { batch = nil }
             invalidBatchID = id
         }
     }
 
-    func isInvalid(_ id: UUID) -> Bool {
-        lock.withLock { invalidBatchID == id }
+    func canClaimEvent(in id: UUID) -> Bool {
+        lock.withLock { activeBatchID == id && invalidBatchID != id }
     }
 
     func clear() {
         lock.withLock {
             batch = nil
+            activeBatchID = nil
             invalidBatchID = nil
         }
     }
@@ -306,6 +325,7 @@ private final class WatcherReader: @unchecked Sendable {
     private var pendingEOF: UInt64?
     private var startupSnapshot: LogFileReader.Snapshot?
     private var abortSnapshot: LogFileReader.Snapshot?
+    private var abortEpoch: UUID?
     private var isDrainingAbort = false
     private var discardAbortedRecords = false
     private var hasAppLaunchBoundary = false
@@ -315,15 +335,18 @@ private final class WatcherReader: @unchecked Sendable {
 
     private let observeFileEvents: Bool
     private let observeFramedRecords: Bool
+    private let didObservePostReadShrink: @Sendable () -> Void
     private let recordRead: @Sendable (UInt64, Int) throws -> Void
     private let didCancelSource: @Sendable (Int32) -> Void
 
     init(observeFileEvents: Bool, recordRead: @escaping @Sendable (UInt64, Int) throws -> Void,
-         didCancelSource: @escaping @Sendable (Int32) -> Void, observeFramedRecords: Bool) {
+         didCancelSource: @escaping @Sendable (Int32) -> Void, observeFramedRecords: Bool,
+         didObservePostReadShrink: @escaping @Sendable () -> Void) {
         self.observeFileEvents = observeFileEvents
         self.recordRead = recordRead
         self.didCancelSource = didCancelSource
         self.observeFramedRecords = observeFramedRecords
+        self.didObservePostReadShrink = didObservePostReadShrink
     }
 
     func start(path: String, generation: UUID, mailbox: WatcherMailbox,
@@ -373,6 +396,7 @@ private final class WatcherReader: @unchecked Sendable {
         startupSnapshot = nil
         recoveredStartup = false
         abortSnapshot = nil
+        abortEpoch = nil
         isDrainingAbort = false
         discardAbortedRecords = false
         hasAppLaunchBoundary = false
@@ -586,10 +610,11 @@ private final class WatcherReader: @unchecked Sendable {
             if discardAbortedRecords { try discardAbortBoundary(in: snapshot) }
             let boundary = abortSnapshot ?? snapshot
             abortSnapshot = boundary
+            abortEpoch = abortEpoch ?? epoch
             let pendingMatches = pendingRead.map {
                 sameFile($0.snapshot, boundary) && $0.epoch == epoch && $0.end <= boundary.size
             } ?? true
-            guard sameFile(snapshot, boundary), snapshot.size >= boundary.size, pendingMatches else {
+            guard sameFile(snapshot, boundary), abortEpoch == epoch, snapshot.size >= boundary.size, pendingMatches else {
                 pendingRead = nil
                 mailbox?.clear()
                 if let reader { try skipContents(through: snapshot.size, reader: reader) }
@@ -608,7 +633,7 @@ private final class WatcherReader: @unchecked Sendable {
         guard let boundary = abortSnapshot, cursor < boundary.size else { return .finished }
         do {
             let snapshot = try observe()
-            guard sameFile(snapshot, boundary), snapshot.size >= boundary.size else {
+            guard sameFile(snapshot, boundary), abortEpoch == epoch, snapshot.size >= boundary.size else {
                 if let reader { try skipContents(through: snapshot.size, reader: reader) }
                 return .invalidated
             }
@@ -690,6 +715,7 @@ private final class WatcherReader: @unchecked Sendable {
 
     func endAbortDrain() {
         abortSnapshot = nil
+        abortEpoch = nil
         pendingEOF = nil
         isDrainingAbort = false
         scheduleDrain()
@@ -711,7 +737,14 @@ private final class WatcherReader: @unchecked Sendable {
             records.append(LogWatcher.Record(line: observeFramedRecords ? line : "", event: event))
         }
         let afterRead = try reader.snapshot()
-        if !reader.stillAtPath(logPath, snapshot: snapshot) || afterRead.size < snapshot.size {
+        if afterRead.size < snapshot.size {
+            // Keep the first observed shrink even if the next observation sees regrowth.
+            didObservePostReadShrink()
+            resetFraming(reader)
+            observed = afterRead
+            return nil
+        }
+        if !reader.stillAtPath(logPath, snapshot: snapshot) {
             _ = try observe()
             return nil
         }

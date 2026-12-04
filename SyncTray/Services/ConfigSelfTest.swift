@@ -200,6 +200,8 @@ enum ConfigSelfTest {
             testMenuWindowAttachment,
             testWatcherAbortTakeover,
             testWatcherReadEpoch,
+            testWatcherPartialInvalidation,
+            testWatcherShrinkRegrowth,
             testBoundedLogWatcher,
             testLogWatcherRecovery,
             testLogWatcherAbortDrain,
@@ -11041,12 +11043,18 @@ enum ConfigSelfTest {
             }
             let retiredRead = held.removeFirst()
             let retired = directory.appendingPathComponent("retired.log")
-            try FileManager.default.moveItem(at: file, to: retired)
-            try Data().write(to: file)
-            watcher.requestDrainForTest()
-            _ = watcher.readOffset
+            var replacementError: Error?
+            watcher.beforeReadyClaimForTest = {
+                do {
+                    try FileManager.default.moveItem(at: file, to: retired)
+                    try Data().write(to: file)
+                    watcher.requestDrainForTest()
+                    _ = watcher.readOffset
+                } catch { replacementError = error }
+            }
             retiredRead()
-            guard probe.lines.isEmpty else {
+            watcher.beforeReadyClaimForTest = nil
+            guard replacementError == nil, probe.lines.isEmpty else {
                 return report(name, slug, false, "(a staged wake applied a result from the retired reader)")
             }
             try append("ready before restart\n")
@@ -11070,6 +11078,106 @@ enum ConfigSelfTest {
             }
             held.removeFirst()()
             return report(name, slug, probe.lines == ["new generation"])
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherPartialInvalidation() -> Bool {
+        let name = "AC-LM16", slug = "watcher-partial-invalidation"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("partial.log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, observeFramedRecords: true)
+        defer { watcher.stopWatching() }
+        let probe = WatcherProbe()
+        let copy = #"{"level":"info","msg":"Copied (new)","object":"old.txt","time":"2026-12-02T12:00:00Z"}"#
+        let freshCopy = copy.replacingOccurrences(of: "old.txt", with: "fresh.txt")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            _ = watcher.readOffset
+            var replacementError: Error?
+            probe.onRecord = { record in
+                guard record.line == copy, probe.records.count == 1 else { return }
+                do {
+                    try FileManager.default.moveItem(at: file, to: directory.appendingPathComponent("retired.log"))
+                    try Data().write(to: file)
+                    watcher.requestDrainForTest()
+                    _ = watcher.readOffset
+                    let writer = try FileHandle(forWritingTo: file)
+                    defer { try? writer.close() }
+                    try writer.write(contentsOf: Data((freshCopy + "\n2026-12-02 12:02:00 - Bisync completed successfully\n").utf8))
+                    watcher.requestDrainForTest()
+                } catch { replacementError = error }
+            }
+            let obsolete = copy + "\n" + copy + "\n2026-12-02 12:01:00 - Bisync failed with exit code 1\n"
+            try Data(obsolete.utf8).write(to: file)
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ probe.records.count >= 3 }), replacementError == nil,
+                  probe.lines == [copy, freshCopy, "2026-12-02 12:02:00 - Bisync completed successfully"],
+                  case .fileChange(let old)? = probe.records[0].event?.type, old.path == "old.txt",
+                  case .fileChange(let fresh)? = probe.records[1].event?.type, fresh.path == "fresh.txt",
+                  case .syncCompleted? = probe.records[2].event?.type else {
+                return report(name, slug, false, "(obsolete file/count or terminal event survived in-turn replacement)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherShrinkRegrowth() -> Bool {
+        let name = "AC-LM17", slug = "watcher-observed-shrink-regrowth"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("regrow.log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let prefix = Data("old partial".utf8)
+        let chunk = LogFileReader.chunkSize
+        let newBytes = Data(("fresh at byte zero\n" + String(repeating: "x", count: chunk * 3)).utf8)
+        let didTruncate = WatcherTestState(false)
+        let regrowth = WatcherTestState(false)
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { offset, count in
+            guard offset == UInt64(prefix.count), count == chunk else { return }
+            guard didTruncate.withValue({ value in
+                defer { value = true }
+                return !value
+            }) else { return }
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.truncate(atOffset: offset + UInt64(count))
+        }, observeFramedRecords: true, didObservePostReadShrink: {
+            do {
+                try newBytes.write(to: file)
+                regrowth.withValue { $0 = true }
+            } catch {
+                NSLog("Could not regrow fixture: %@", String(describing: error))
+            }
+        })
+        defer { watcher.stopWatching() }
+        let probe = WatcherProbe()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            try prefix.write(to: file)
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ watcher.readOffset == UInt64(prefix.count) }) else {
+                return report(name, slug, false, "(partial framing fixture did not commit)")
+            }
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data(("-obsolete\n" + String(repeating: "o", count: chunk * 2)).utf8))
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ watcher.readOffset == UInt64(newBytes.count) }),
+                  didTruncate.snapshot, regrowth.snapshot, probe.lines == ["fresh at byte zero"] else {
+                return report(name, slug, false, "(an observed shrink lost the start of the regrown file or kept its old fragment)")
+            }
+            return report(name, slug, true)
         } catch {
             return report(name, slug, false, "(\(error))")
         }
