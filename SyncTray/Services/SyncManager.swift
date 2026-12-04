@@ -545,7 +545,7 @@ final class SyncManager: ObservableObject {
     /// writing its last line.
     private let autoFixLockRetryDelay: TimeInterval = 5
 
-    private let maxRecentChanges = 20
+    private let maxRecentChanges = 6
 
     init(profileStore: ProfileStore? = nil) {
         self.profileStore = profileStore ?? ProfileStore()
@@ -962,30 +962,30 @@ final class SyncManager: ObservableObject {
         let repeated = FileChange(timestamp: now, path: first.path, operation: .deleted)
         emit(.fileChange(repeated), for: other)
         let otherDeadline = pending(other).fireDate
-        for index in 2...19 {
+        for index in 2...5 {
             change("nested/file-\(index)", for: main)
             guard publicationCount == index + 1 else {
                 return "accepted change \(index + 1) did not publish exactly once"
             }
         }
         let tiedChanges = latestSnapshot.suffix(2)
-        guard publicationCount == 20, latestSnapshot.count == 20,
-              latestSnapshot.dropLast(2).map(\.path) == (2...19).reversed().map({ "nested/file-\($0)" }),
+        guard publicationCount == 6, latestSnapshot.count == 6,
+              latestSnapshot.dropLast(2).map(\.path) == (2...5).reversed().map({ "nested/file-\($0)" }),
               tiedChanges.map(\.id) == [repeated.id, first.id],
               tiedChanges.map(\.timestamp) == [now, now],
               tiedChanges.map(\.path) == [first.path, first.path],
               tiedChanges.map(\.operation) == [.deleted, .copied],
               tiedChanges.map(\.profileName) == [other.name, main.name] else {
-            return "20 accepted changes lost a repeated path, event identity, profile, or insertion order"
+            return "six accepted changes lost a repeated path, event identity, profile, or insertion order"
         }
-        change("nested/file-20", for: main)
-        guard publicationCount == 21, largestSnapshot == 20, latestSnapshot.count == 20,
-              latestSnapshot.dropLast().map(\.path) == (2...20).reversed().map({ "nested/file-\($0)" }),
+        change("nested/file-6", for: main)
+        guard publicationCount == 7, largestSnapshot == 6, latestSnapshot.count == 6,
+              latestSnapshot.dropLast().map(\.path) == (2...6).reversed().map({ "nested/file-\($0)" }),
               latestSnapshot.last?.id == repeated.id else {
-            return "the 21st accepted change did not publish once and evict just the oldest event"
+            return "the seventh accepted change did not publish once and evict just the oldest event"
         }
 
-        for index in 21..<100_000 {
+        for index in 7..<100_000 {
             change("nested/file-\(index)", for: main)
             guard publicationCount == index + 1 else {
                 return "accepted change \(index + 1) did not publish exactly once"
@@ -997,8 +997,8 @@ final class SyncManager: ObservableObject {
         let largeBatch = pending(main)
         guard manager.currentSyncChangeCounts[main.id] == 100_000, largeBatch.count == 100_000,
               largeBatch.samples == ["nested/file-1", "nested/file-2", "nested/file-3"],
-              publicationCount == 100_001, largestSnapshot == 20, latestSnapshot == manager.recentChanges,
-              latestSnapshot.map(\.path) == (99_981...100_000).reversed().map({ "nested/file-\($0)" }),
+              publicationCount == 100_001, largestSnapshot == 6, latestSnapshot == manager.recentChanges,
+              latestSnapshot.map(\.path) == (99_995...100_000).reversed().map({ "nested/file-\($0)" }),
               let latestDeadline = largeBatch.fireDate, latestDeadline > firstDeadline,
               latestDeadline.timeIntervalSince(beforeLastChange) >= 2, notices.isEmpty,
               manager.currentSyncChangeCounts[other.id] == 1, pending(other).count == 1,

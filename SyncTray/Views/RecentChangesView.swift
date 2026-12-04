@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
 struct RecentChangesView: View {
     @EnvironmentObject var syncManager: SyncManager
+    @State private var hoveredPosition: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -10,21 +12,45 @@ struct RecentChangesView: View {
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 16)
 
-            if syncManager.recentChanges.isEmpty {
+            let changes = syncManager.recentChanges
+            if changes.isEmpty {
                 emptyState
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(syncManager.recentChanges) { change in
-                            FileChangeRow(change: change)
-                                .onTapGesture {
-                                    syncManager.openFileInFinder(change)
+                VStack(spacing: 2) {
+                    ForEach(0..<6) { position in
+                        if position < changes.count {
+                            let change = changes[position]
+                            Button {
+                                syncManager.openFileInFinder(change)
+                            } label: {
+                                FileChangeRow(change: change, isHovered: hoveredPosition == position)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Click to reveal in Finder")
+                            .onHover { hovering in
+                                if hovering {
+                                    hoveredPosition = position
+                                } else if hoveredPosition == position {
+                                    hoveredPosition = nil
                                 }
+                            }
+                            .onDisappear {
+                                if hoveredPosition == position {
+                                    hoveredPosition = nil
+                                }
+                            }
                         }
                     }
-                    .padding(.horizontal, 8)
                 }
-                .frame(height: 210)
+                .padding(.horizontal, 8)
+            }
+        }
+        .background {
+            MenuWindowVisibility { visible in
+                if !visible {
+                    hoveredPosition = nil
+                }
             }
         }
     }
@@ -48,7 +74,7 @@ struct RecentChangesView: View {
 
 struct FileChangeRow: View {
     let change: FileChange
-    @State private var isHovered = false
+    let isHovered: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -89,7 +115,7 @@ struct FileChangeRow: View {
 
             Spacer()
 
-            Text(change.timestamp, formatter: timeFormatter)
+            Text(change.timestamp, formatter: Self.timeFormatter)
                 .font(.system(size: 10))
                 .foregroundColor(.secondary)
         }
@@ -97,16 +123,88 @@ struct FileChangeRow: View {
         .padding(.vertical, 4)
         .background(isHovered ? Color.primary.opacity(0.1) : Color.primary.opacity(0.03))
         .cornerRadius(4)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .help("Click to reveal in Finder")
     }
 
-    private var timeFormatter: DateFormatter {
+    private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter
+    }()
+}
+
+@MainActor
+private struct MenuWindowVisibility: NSViewRepresentable {
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> Probe {
+        Probe(onChange: onChange)
+    }
+
+    func updateNSView(_ view: Probe, context: Context) {
+        view.onChange = onChange
+    }
+
+    static func dismantleNSView(_ view: Probe, coordinator: ()) {
+        view.detach()
+    }
+
+    final class Probe: NSView {
+        var onChange: (Bool) -> Void
+        private var isPresented = false
+
+        init(onChange: @escaping (Bool) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if window !== newWindow {
+                detach()
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            let notifications: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didResignKeyNotification,
+                NSWindow.willCloseNotification
+            ]
+            for name in notifications {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(windowVisibilityChanged), name: name, object: window
+                )
+            }
+            // A window can already be ordered in when SwiftUI mounts this view.
+            // Recheck after the mount transaction, where state can be published.
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                self.report(window.isVisible)
+            }
+        }
+
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            report(false)
+        }
+
+        @objc private func windowVisibilityChanged(_ notification: Notification) {
+            guard let window, notification.object as? NSWindow === window else { return }
+            report(notification.name != NSWindow.willCloseNotification && window.isVisible)
+        }
+
+        private func report(_ visible: Bool) {
+            guard visible != isPresented else { return }
+            isPresented = visible
+            onChange(visible)
+        }
     }
 }
 
