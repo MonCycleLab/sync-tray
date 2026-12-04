@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 struct RecentChangesView: View {
-    @EnvironmentObject var syncManager: SyncManager
+    @ObservedObject var store: RecentChangesStore
+    let openFileInFinder: (FileChange) -> Void
     @State private var hoveredPosition: Int?
 
     var body: some View {
@@ -12,7 +13,7 @@ struct RecentChangesView: View {
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 16)
 
-            let changes = syncManager.recentChanges
+            let changes = store.snapshot
             if changes.isEmpty {
                 emptyState
             } else {
@@ -21,7 +22,7 @@ struct RecentChangesView: View {
                         if position < changes.count {
                             let change = changes[position]
                             Button {
-                                syncManager.openFileInFinder(change)
+                                openFileInFinder(change)
                             } label: {
                                 FileChangeRow(change: change, isHovered: hoveredPosition == position)
                                     .contentShape(Rectangle())
@@ -48,7 +49,8 @@ struct RecentChangesView: View {
         }
         .background {
             MenuWindowVisibility { visible in
-                if !visible {
+                store.setPresented(visible)
+                if !visible, hoveredPosition != nil {
                     hoveredPosition = nil
                 }
             }
@@ -209,7 +211,6 @@ private struct MenuWindowVisibility: NSViewRepresentable {
 }
 
 #Preview {
-    RecentChangesView()
-        .environmentObject(SyncManager())
+    RecentChangesView(store: RecentChangesStore(), openFileInFinder: { _ in })
         .frame(width: 320)
 }
