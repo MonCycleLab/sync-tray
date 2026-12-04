@@ -202,6 +202,7 @@ enum ConfigSelfTest {
             testWatcherReadEpoch,
             testWatcherPartialInvalidation,
             testWatcherShrinkRegrowth,
+            testWatcherRotationGap,
             testBoundedLogWatcher,
             testLogWatcherRecovery,
             testLogWatcherAbortDrain,
@@ -11176,6 +11177,94 @@ enum ConfigSelfTest {
             guard waitForLogFixture({ watcher.readOffset == UInt64(newBytes.count) }),
                   didTruncate.snapshot, regrowth.snapshot, probe.lines == ["fresh at byte zero"] else {
                 return report(name, slug, false, "(an observed shrink lost the start of the regrown file or kept its old fragment)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherRotationGap() -> Bool {
+        let name = "AC-LM18", slug = "watcher-rotation-gap"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let change = #"{"level":"info","msg":"Copied (new)","object":"pending.txt","time":"2026-12-02T12:00:00Z"}"#
+        let terminal = "2026-12-02 12:01:00 - Bisync failed with exit code 1"
+        let fresh = change.replacingOccurrences(of: "pending.txt", with: "fresh.txt")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for mode in ["same inode", "replacement", "abort"] {
+                let file = directory.appendingPathComponent(mode + ".log")
+                let moved = file.appendingPathExtension("rotated")
+                try Data().write(to: file)
+                let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, observeFramedRecords: true)
+                defer { watcher.stopWatching() }
+                let probe = WatcherProbe()
+                var wakes: [@MainActor () -> Void] = []
+                watcher.delegate = probe
+                watcher.holdDeliveryForTest = { wakes.append($0) }
+                watcher.startWatching()
+                _ = watcher.readOffset
+                try Data((change + "\n" + terminal + "\n").utf8).write(to: file)
+                watcher.requestDrainForTest()
+                guard waitForLogFixture({ wakes.count == 1 }) else {
+                    return report(name, slug, false, "(\(mode) did not stage its batch)")
+                }
+                var renameError: Error?
+                func enterGap() {
+                    do {
+                        try FileManager.default.moveItem(at: file, to: moved)
+                        watcher.requestDrainForTest()
+                        _ = watcher.readOffset
+                    } catch { renameError = error }
+                }
+                if mode == "same inode" {
+                    probe.onRecord = { _ in
+                        probe.onRecord = nil
+                        enterGap()
+                    }
+                } else {
+                    enterGap()
+                }
+                wakes.removeFirst()()
+                let duringGap = mode == "same inode" ? [change] : []
+                guard renameError == nil, probe.lines == duringGap, watcher.readOffset == 0 else {
+                    return report(name, slug, false, "(\(mode) published during the missing-path interval)")
+                }
+                if mode == "abort" {
+                    guard watcher.readPendingLines() == .retry, probe.lines.isEmpty else {
+                        return report(name, slug, false, "(abort delivered while the log path was absent)")
+                    }
+                }
+                if mode == "replacement" {
+                    try Data().write(to: file)
+                } else {
+                    try FileManager.default.moveItem(at: moved, to: file)
+                }
+                if mode == "abort" {
+                    guard watcher.readPendingLines() == .drained, probe.lines == [change, terminal] else {
+                        return report(name, slug, false, "(abort did not take the recovered batch exactly once)")
+                    }
+                } else {
+                    guard waitForLogFixture({
+                        while !wakes.isEmpty { wakes.removeFirst()() }
+                        return !watcher.hasPendingBatchForTest
+                    }), probe.lines == (mode == "same inode" ? [change, terminal] : []) else {
+                        return report(name, slug, false, "(\(mode) recovery lost or replayed staged events)")
+                    }
+                }
+                let writer = try FileHandle(forWritingTo: file)
+                defer { try? writer.close() }
+                try writer.seekToEnd()
+                try writer.write(contentsOf: Data((fresh + "\n").utf8))
+                watcher.requestDrainForTest()
+                let expected = mode == "replacement" ? [fresh] : [change, terminal, fresh]
+                guard waitForLogFixture({
+                    while !wakes.isEmpty { wakes.removeFirst()() }
+                    return probe.lines == expected
+                }) else {
+                    return report(name, slug, false, "(\(mode) failed to catch up after rotation)")
+                }
             }
             return report(name, slug, true)
         } catch {

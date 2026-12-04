@@ -97,14 +97,19 @@ final class LogWatcher {
     }
 
     private func takeReady(_ id: UUID, generation token: UUID) {
-        guard generation == token, !drainingAbort, delivery == nil else { return }
+        guard generation == token, !drainingAbort else { return }
+        if delivery?.batch.id == id {
+            deliverTurn(id, generation: token)
+            return
+        }
+        guard delivery == nil else { return }
         #if DEBUG
         beforeReadyClaimForTest?()
         #endif
         switch mailbox.claim(id) {
         case .invalid:
             acknowledge(id, generation: token)
-        case .missing:
+        case .missing, .paused:
             break
         case .claimed(let batch):
             delivery = (batch, 0)
@@ -116,10 +121,15 @@ final class LogWatcher {
         guard generation == token, !drainingAbort, let current = delivery, current.batch.id == id else { return }
         let end = min(current.index + 128, current.batch.records.count)
         for index in current.index..<end {
-            guard mailbox.canClaimEvent(in: id) else {
+            switch mailbox.eventClaim(in: id) {
+            case .paused:
+                return
+            case .invalid:
                 delivery = nil
                 acknowledge(id, generation: token)
                 return
+            case .valid:
+                break
             }
             delivery?.index = index + 1
             delegate?.logWatcher(self, didReceive: current.batch.records[index])
@@ -226,6 +236,7 @@ final class LogWatcher {
 
     #if DEBUG
     var readOffset: UInt64 { reader.queue.sync { reader.readOffset } }
+    var hasPendingBatchForTest: Bool { reader.queue.sync { reader.pendingBatchID != nil } }
 
     func requestDrainForTest() {
         reader.queue.async { [reader] in reader.handleSignal() }
@@ -242,17 +253,24 @@ private final class WatcherMailbox: @unchecked Sendable {
         case invalid
         case claimed(LogWatcher.Batch)
         case missing
+        case paused
     }
+
+    enum EventClaim { case valid, invalid, paused }
 
     private let lock = NSLock()
     private var batch: LogWatcher.Batch?
     private var activeBatchID: UUID?
     private var invalidBatchID: UUID?
+    private var pausedBatchID: UUID?
+    private var waitsForResume = false
 
     func stage(_ result: LogWatcher.Batch) {
         lock.withLock {
             precondition(batch == nil)
             invalidBatchID = nil
+            pausedBatchID = nil
+            waitsForResume = false
             activeBatchID = result.id
             batch = result
         }
@@ -261,22 +279,49 @@ private final class WatcherMailbox: @unchecked Sendable {
     func claim(_ id: UUID) -> Claim {
         lock.withLock {
             if invalidBatchID == id { return .invalid }
+            if pausedBatchID == id {
+                waitsForResume = true
+                return .paused
+            }
             guard let staged = batch, staged.id == id else { return .missing }
             defer { batch = nil }
             return .claimed(staged)
         }
     }
 
-    func invalidate(_ id: UUID) {
+    func invalidate(_ id: UUID) -> Bool {
         lock.withLock {
-            guard activeBatchID == id else { return }
+            guard activeBatchID == id else { return false }
             if batch?.id == id { batch = nil }
             invalidBatchID = id
+            pausedBatchID = nil
+            defer { waitsForResume = false }
+            return waitsForResume
         }
     }
 
-    func canClaimEvent(in id: UUID) -> Bool {
-        lock.withLock { activeBatchID == id && invalidBatchID != id }
+    func pause(_ id: UUID) {
+        lock.withLock {
+            if activeBatchID == id, invalidBatchID != id { pausedBatchID = id }
+        }
+    }
+
+    func resume(_ id: UUID) -> Bool {
+        lock.withLock {
+            guard pausedBatchID == id else { return false }
+            pausedBatchID = nil
+            defer { waitsForResume = false }
+            return waitsForResume
+        }
+    }
+
+    func eventClaim(in id: UUID) -> EventClaim {
+        lock.withLock {
+            guard activeBatchID == id, invalidBatchID != id else { return .invalid }
+            guard pausedBatchID == id else { return .valid }
+            waitsForResume = true
+            return .paused
+        }
     }
 
     func clear() {
@@ -284,6 +329,8 @@ private final class WatcherMailbox: @unchecked Sendable {
             batch = nil
             activeBatchID = nil
             invalidBatchID = nil
+            pausedBatchID = nil
+            waitsForResume = false
         }
     }
 }
@@ -473,9 +520,14 @@ private final class WatcherReader: @unchecked Sendable {
         guard !isDrainingAbort, !retryScheduled, pendingRead.epoch == epoch else { return }
         // A replacement or observable shrink retires the staged result. Wait
         // for main to drop/acknowledge that result before staging its successor.
-        _ = try? observe()
-        if pendingRead.epoch != epoch {
-            mailbox?.invalidate(pendingRead.id)
+        do {
+            _ = try observe()
+            let id = pendingRead.id
+            let wake = pendingRead.epoch != epoch ? mailbox?.invalidate(id) : mailbox?.resume(id)
+            if wake == true { onReady?(id) }
+        } catch {
+            mailbox?.pause(pendingRead.id)
+            recover(reason: fromPoll ? "polling_error" : "read_error")
         }
     }
 
@@ -513,6 +565,7 @@ private final class WatcherReader: @unchecked Sendable {
             return try openReader(readReplacementBoundary: true)
         }
         guard reader.stillAtPath(logPath, snapshot: previous) else {
+            if let pendingRead { mailbox?.pause(pendingRead.id) }
             closeReader()
             let replacement = try openReader(readReplacementBoundary: true)
             onRecovery?("file_replaced", nil)
@@ -533,7 +586,7 @@ private final class WatcherReader: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, self.generation == token else { return }
             self.retryScheduled = false
-            self.scheduleDrain()
+            self.handleSignal()
         }
     }
 
@@ -621,6 +674,7 @@ private final class WatcherReader: @unchecked Sendable {
                 return .invalidated
             }
             _ = try readStartupContext()
+            if let pendingRead { _ = mailbox?.resume(pendingRead.id) }
             return .drained
         } catch {
             closeReader()
