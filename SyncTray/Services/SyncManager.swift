@@ -935,16 +935,61 @@ final class SyncManager: ObservableObject {
             pending(profile).count == 0 && pending(profile).fireDate == nil
         }
 
+        var publicationCount = 0
+        var largestSnapshot = 0
+        var latestSnapshot: [FileChange] = []
+        let observation = manager.$recentChanges.dropFirst().sink { snapshot in
+            publicationCount += 1
+            largestSnapshot = max(largestSnapshot, snapshot.count)
+            latestSnapshot = snapshot
+        }
+        defer { observation.cancel() }
+
         emit(.syncCompleted, for: main)
-        guard notices.isEmpty, clean(main) else { return "zero changes emitted a notice" }
+        change("nested/.DS_Store", for: main)
+        guard publicationCount == 0, manager.recentChanges.isEmpty,
+              notices.isEmpty, clean(main) else {
+            return "zero accepted changes produced a snapshot or notice"
+        }
 
         // Count from the first accepted event even if no start marker was seen.
-        change("nested/file-1", for: main)
+        let first = FileChange(timestamp: now, path: "nested/file-1", operation: .copied)
+        emit(.fileChange(first), for: main)
+        guard publicationCount == 1, latestSnapshot.map(\.id) == [first.id] else {
+            return "one accepted change did not publish exactly one matching snapshot"
+        }
         guard let firstDeadline = pending(main).fireDate else { return "first batch timer missing" }
-        change("second/keep", for: other)
+        let repeated = FileChange(timestamp: now, path: first.path, operation: .deleted)
+        emit(.fileChange(repeated), for: other)
         let otherDeadline = pending(other).fireDate
-        for index in 2..<100_000 {
+        for index in 2...19 {
             change("nested/file-\(index)", for: main)
+            guard publicationCount == index + 1 else {
+                return "accepted change \(index + 1) did not publish exactly once"
+            }
+        }
+        let tiedChanges = latestSnapshot.suffix(2)
+        guard publicationCount == 20, latestSnapshot.count == 20,
+              latestSnapshot.dropLast(2).map(\.path) == (2...19).reversed().map({ "nested/file-\($0)" }),
+              tiedChanges.map(\.id) == [repeated.id, first.id],
+              tiedChanges.map(\.timestamp) == [now, now],
+              tiedChanges.map(\.path) == [first.path, first.path],
+              tiedChanges.map(\.operation) == [.deleted, .copied],
+              tiedChanges.map(\.profileName) == [other.name, main.name] else {
+            return "20 accepted changes lost a repeated path, event identity, profile, or insertion order"
+        }
+        change("nested/file-20", for: main)
+        guard publicationCount == 21, largestSnapshot == 20, latestSnapshot.count == 20,
+              latestSnapshot.dropLast().map(\.path) == (2...20).reversed().map({ "nested/file-\($0)" }),
+              latestSnapshot.last?.id == repeated.id else {
+            return "the 21st accepted change did not publish once and evict just the oldest event"
+        }
+
+        for index in 21..<100_000 {
+            change("nested/file-\(index)", for: main)
+            guard publicationCount == index + 1 else {
+                return "accepted change \(index + 1) did not publish exactly once"
+            }
         }
         let beforeLastChange = Date()
         change("nested/file-100000", for: main)
@@ -952,7 +997,8 @@ final class SyncManager: ObservableObject {
         let largeBatch = pending(main)
         guard manager.currentSyncChangeCounts[main.id] == 100_000, largeBatch.count == 100_000,
               largeBatch.samples == ["nested/file-1", "nested/file-2", "nested/file-3"],
-              manager.recentChanges.map(\.path) == (99_981...100_000).reversed().map({ "nested/file-\($0)" }),
+              publicationCount == 100_001, largestSnapshot == 20, latestSnapshot == manager.recentChanges,
+              latestSnapshot.map(\.path) == (99_981...100_000).reversed().map({ "nested/file-\($0)" }),
               let latestDeadline = largeBatch.fireDate, latestDeadline > firstDeadline,
               latestDeadline.timeIntervalSince(beforeLastChange) >= 2, notices.isEmpty,
               manager.currentSyncChangeCounts[other.id] == 1, pending(other).count == 1,
@@ -4464,10 +4510,12 @@ final class SyncManager: ObservableObject {
     }
 
     private func addRecentChange(_ change: FileChange) {
-        recentChanges.insert(change, at: 0)
-        if recentChanges.count > maxRecentChanges {
-            recentChanges = Array(recentChanges.prefix(maxRecentChanges))
+        var updated = recentChanges
+        if updated.count == maxRecentChanges {
+            updated.removeLast()
         }
+        updated.insert(change, at: 0)
+        recentChanges = updated
     }
 
     // MARK: - FinderSync IPC
