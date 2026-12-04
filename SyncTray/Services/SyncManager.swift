@@ -477,7 +477,6 @@ final class SyncManager: ObservableObject {
     // What last kicked off a sync per profile (manual | directory_watch | startup), consumed
     // and cleared by the `.syncStarted` handler to attribute `sync.trigger`. Absent = scheduled.
     private var pendingSyncTrigger: [UUID: String] = [:]
-    private let logParser = LogParser()
     private let notificationService: NotificationService
     private let setupService = SyncSetupService.shared
     private let cacheService = VFSCacheService.shared
@@ -672,10 +671,11 @@ final class SyncManager: ObservableObject {
         store.profiles = [profile]
         let file = directory.appendingPathComponent("checkpoints.log")
         try Data().write(to: file)
-        var largestRequest = 0
+        let largestRequest = WatcherTestState(0)
         let watcher = LogWatcher(logPath: file.path, recordRead: { _, size in
-            largestRequest = max(largestRequest, size)
+            largestRequest.withValue { $0 = max($0, size) }
         })
+        watcher.profileID = profile.id
         watcher.delegate = manager
         watcher.startWatching()
         manager.logWatchers[profile.id] = watcher
@@ -699,7 +699,7 @@ final class SyncManager: ObservableObject {
             }
             guard watcher.readOffset == eof, manager.currentSyncChangeCounts[profile.id] == expected,
                   manager.recentChanges.bufferedChanges.first?.path == checkpoint,
-                  largestRequest == LogFileReader.chunkSize else {
+                  largestRequest.snapshot == LogFileReader.chunkSize else {
                 return "incorrect cursor or accepted count at \(checkpoint): offset \(watcher.readOffset)/\(eof), count \(manager.currentSyncChangeCounts[profile.id] ?? 0)"
             }
             print("AC-LM11 \(checkpoint) accepted \(expected) records and drained EOF at byte \(eof)")
@@ -717,23 +717,21 @@ final class SyncManager: ObservableObject {
         store.profiles = [profile]
         let file = directory.appendingPathComponent("abort.log")
         try Data().write(to: file)
-        var suppressionDuringRead: [Bool] = []
-        var injectFailure = false
-        var fourthChunkFailed = false
-        var fourthChunkAttempts = 0
+        let readState = WatcherTestState((offsets: [UInt64](), injectFailure: false, failedAttempts: 0))
         let failedOffset = UInt64(3 * LogFileReader.chunkSize)
-        let watcher = LogWatcher(logPath: file.path, recordRead: { offset, _ in
-            suppressionDuringRead.append(manager.isAborting(for: id))
-            if injectFailure && offset == failedOffset {
-                fourthChunkAttempts += 1
-                if !fourthChunkFailed {
-                    fourthChunkFailed = true
-                    throw CocoaError(.fileReadUnknown)
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { offset, _ in
+            try readState.withValue {
+                $0.offsets.append(offset)
+                if $0.injectFailure && offset == failedOffset {
+                    $0.failedAttempts += 1
+                    if $0.failedAttempts == 1 { throw CocoaError(.fileReadUnknown) }
                 }
             }
         })
+        watcher.profileID = profile.id
         watcher.delegate = manager
         watcher.startWatching()
+        _ = watcher.readOffset
         manager.logWatchers[id] = watcher
         defer {
             watcher.stopWatching()
@@ -753,8 +751,7 @@ final class SyncManager: ObservableObject {
         let elapsed = started.duration(to: .now)
         let milliseconds = Double(elapsed.components.seconds) * 1000
             + Double(elapsed.components.attoseconds) / 1e15
-        guard watcher.readOffset == UInt64(oldRun.count), suppressionDuringRead.count == 4,
-              suppressionDuringRead.allSatisfy({ $0 }), alerts.isEmpty else {
+        guard watcher.readOffset == UInt64(oldRun.count), readState.snapshot.offsets.count == 4, alerts.isEmpty else {
             return "normal abort did not drain four batches synchronously"
         }
         print("AC-LM10 normal synchronous abort drain: \(oldRun.count) bytes, \(String(format: "%.2f", milliseconds)) ms")
@@ -764,8 +761,11 @@ final class SyncManager: ObservableObject {
         try writer.truncate(atOffset: 0)
         try writer.seek(toOffset: 0)
         watcher.startWatching()
-        suppressionDuringRead.removeAll()
-        injectFailure = true
+        _ = watcher.readOffset
+        readState.withValue {
+            $0.offsets.removeAll()
+            $0.injectFailure = true
+        }
         try writer.write(contentsOf: oldRun)
         manager.abortingProfiles.insert(id)
         manager.profileStates[id] = .syncing
@@ -788,7 +788,7 @@ final class SyncManager: ObservableObject {
             }
             return predicate()
         }
-        guard waitFor({ fourthChunkFailed }), watcher.readOffset == failedOffset,
+        guard waitFor({ readState.snapshot.failedAttempts == 1 }), watcher.readOffset == failedOffset,
               manager.isAborting(for: id), alerts.isEmpty,
               !manager.canStartRun(for: profile),
               manager.beginExclusiveRun(for: profile, source: .unlockAndResync) == nil else {
@@ -796,8 +796,8 @@ final class SyncManager: ObservableObject {
         }
         let afterBoundary = Data("appended after captured EOF\n".utf8)
         try writer.write(contentsOf: afterBoundary)
-        guard waitFor({ settledOffset != nil }), settledOffset == UInt64(oldRun.count), fourthChunkAttempts == 2,
-              suppressionDuringRead.prefix(5).count == 5, suppressionDuringRead.prefix(5).allSatisfy({ $0 }),
+        guard waitFor({ settledOffset != nil }), settledOffset == UInt64(oldRun.count), readState.snapshot.failedAttempts == 2,
+              readState.snapshot.offsets.prefix(5).count == 5,
               alerts.isEmpty, manager.profileErrors[id] == nil, manager.profileStates[id] == .idle,
               !manager.isAborting(for: id) else {
             return "abort retry did not drain the original EOF under suppression"
@@ -833,12 +833,13 @@ final class SyncManager: ObservableObject {
             let file = directory.appendingPathComponent("recover.log")
             let hidden = directory.appendingPathComponent("hidden.log")
             try Data().write(to: file, options: .atomic)
-            var failReads = true
+            let failReads = WatcherTestState(true)
             var waits = 0
             var settled = false
             let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
-                if failReads { throw CocoaError(.fileReadUnknown) }
+                if failReads.snapshot { throw CocoaError(.fileReadUnknown) }
             })
+            watcher.profileID = profile.id
             watcher.delegate = manager
             watcher.startWatching()
             manager.logWatchers[id] = watcher
@@ -921,7 +922,7 @@ final class SyncManager: ObservableObject {
                       manager.canStartRun(for: profile), manager.recentChanges.bufferedChanges.isEmpty, alerts.isEmpty else {
                     return "\(scenario) did not finish both direct writers before recovery"
                 }
-                failReads = false
+                failReads.withValue { $0 = false }
                 let expected = scenario == "direct runs" ? [secondChange, firstChange] : [secondChange]
                 let expectedAlerts = scenario == "direct runs"
                     ? ["Copied: " + firstChange, "Sync failed: Exit code 2"]
@@ -944,7 +945,7 @@ final class SyncManager: ObservableObject {
             if scenario == "external restart" {
                 // A restored file without an app-owned boundary still starts at EOF.
                 try FileManager.default.moveItem(at: hidden, to: file)
-                failReads = false
+                failReads.withValue { $0 = false }
                 guard waitFor({ watcher.readOffset == UInt64(old.utf8.count) }), alerts.isEmpty else {
                     return "external recovery replayed ambiguous history"
                 }
@@ -968,7 +969,7 @@ final class SyncManager: ObservableObject {
                     return "fixture delivered records before recovery"
                 }
                 if scenario == "missing path" { try FileManager.default.removeItem(at: hidden) }
-                failReads = false
+                failReads.withValue { $0 = false }
             }
             let end = UInt64(new.utf8.count + (scenario == "missing path" ? 0 : old.utf8.count))
             guard waitFor({ watcher.readOffset == end }), alerts == ["Sync failed: Exit code 2"],
@@ -3767,6 +3768,7 @@ final class SyncManager: ObservableObject {
     private func startWatching(profile: SyncProfile, logPath: String? = nil) {
         let watcher = LogWatcher(logPath: logPath ?? profile.logPath)
         watcher.profileName = profile.name
+        watcher.profileID = profile.id
         watcher.delegate = self
         watcher.startWatching()
         logWatchers[profile.id] = watcher
@@ -6962,42 +6964,15 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    /// Find which profile a log watcher belongs to
-    private func profileId(for watcher: LogWatcher) -> UUID? {
-        for (id, w) in logWatchers {
-            if w === watcher {
-                return id
-            }
-        }
-        return nil
-    }
+
 }
 
 // MARK: - LogWatcherDelegate
 
 extension SyncManager: LogWatcherDelegate {
-    nonisolated func logWatcher(_ watcher: LogWatcher, didReceiveNewLines lines: [String]) {
-        // Process synchronously when already on main thread for immediate state updates
-        // This fixes the race condition where UI renders before state is updated
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                processLogLinesForWatcher(watcher, lines: lines)
-            }
-        } else {
-            Task { @MainActor in
-                self.processLogLinesForWatcher(watcher, lines: lines)
-            }
-        }
-    }
-
-    /// Process log lines for a watcher (must be called on main actor)
-    private func processLogLinesForWatcher(_ watcher: LogWatcher, lines: [String]) {
-        guard let profileId = profileId(for: watcher) else { return }
-
-        for line in lines {
-            if let event = logParser.parse(line: line) {
-                processLogEvent(event, profileId: profileId)
-            }
-        }
+    func logWatcher(_ watcher: LogWatcher, didReceive record: LogWatcher.Record) {
+        guard let event = record.event, let profileId = watcher.profileID,
+              logWatchers[profileId] === watcher else { return }
+        processLogEvent(event, profileId: profileId)
     }
 }

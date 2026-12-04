@@ -1,9 +1,11 @@
 import Foundation
 
+@MainActor
 protocol LogWatcherDelegate: AnyObject {
-    func logWatcher(_ watcher: LogWatcher, didReceiveNewLines lines: [String])
+    func logWatcher(_ watcher: LogWatcher, didReceive record: LogWatcher.Record)
 }
 
+@MainActor
 final class LogWatcher {
     enum DrainOutcome: Equatable {
         case drained
@@ -11,13 +13,292 @@ final class LogWatcher {
         case invalidated
     }
 
+    struct Record: Sendable {
+        let line: String
+        let event: ParsedLogEvent?
+    }
+
+    fileprivate struct Batch: Sendable {
+        let id: UUID
+        let records: [Record]
+    }
+
+    private let reader: WatcherReader
+    private let mailbox = WatcherMailbox()
     private var logPath: String
     var profileName = ""
+    var profileID: UUID?
     weak var delegate: LogWatcherDelegate?
+    private var generation: UUID?
+    private var delivery: (batch: Batch, index: Int)?
+    private var drainingAbort = false
+    private var abandonedDrain = false
+    #if DEBUG
+    var holdDeliveryForTest: ((@escaping @MainActor () -> Void) -> Void)?
+    var beforeAbortJoinForTest: (() -> Void)?
+    #endif
 
-    private var generation = UUID()
+    init(
+        logPath: String, observeFileEvents: Bool = true,
+        recordRead: @escaping @Sendable (UInt64, Int) throws -> Void = { _, _ in },
+        didCancelSource: @escaping @Sendable (Int32) -> Void = { _ in },
+        observeFramedRecords: Bool = false
+    ) {
+        self.logPath = logPath
+        reader = WatcherReader(observeFileEvents: observeFileEvents, recordRead: recordRead,
+                               didCancelSource: didCancelSource, observeFramedRecords: observeFramedRecords)
+    }
+
+    func updateLogPath(_ path: String) {
+        logPath = path
+        startWatching()
+    }
+
+    func startWatching() {
+        stopWatching()
+        let token = UUID()
+        generation = token
+        let path = logPath
+        let mailbox = mailbox
+        reader.queue.sync { [reader] in
+            reader.start(path: path, generation: token, mailbox: mailbox, onReady: { [weak self] batchID in
+                guard let watcher = self else { return }
+                DispatchQueue.main.async { [weak watcher] in
+                    watcher?.runScheduledDelivery { [weak watcher] in
+                        watcher?.takeReady(batchID, generation: token)
+                    }
+                }
+            }, onRecovery: { [weak self] reason, missedBytes in
+                guard let watcher = self else { return }
+                DispatchQueue.main.async { [weak watcher] in
+                    guard let watcher, watcher.generation == token else { return }
+                    TelemetryService.shared.recordLogWatcherRecovery(
+                        reason: reason, profileName: watcher.profileName, missedBytes: missedBytes ?? 0
+                    )
+                }
+            })
+        }
+    }
+
+    func stopWatching() {
+        generation = nil
+        delivery = nil
+        drainingAbort = false
+        abandonedDrain = false
+        mailbox.clear()
+        reader.queue.async { [reader] in reader.stop() }
+    }
+
+    func setActivelySyncing(_ active: Bool) {
+        reader.queue.async { [reader] in reader.setActivelySyncing(active) }
+    }
+
+    private func takeReady(_ id: UUID, generation token: UUID) {
+        guard generation == token, !drainingAbort, delivery == nil else { return }
+        if mailbox.isInvalid(id) {
+            acknowledge(id, generation: token)
+            return
+        }
+        guard let batch = mailbox.take(id) else { return }
+        delivery = (batch, 0)
+        deliverTurn(id, generation: token)
+    }
+
+    private func deliverTurn(_ id: UUID, generation token: UUID) {
+        guard generation == token, !drainingAbort, let current = delivery, current.batch.id == id else { return }
+        if mailbox.isInvalid(id) {
+            delivery = nil
+            acknowledge(id, generation: token)
+            return
+        }
+        let end = min(current.index + 128, current.batch.records.count)
+        for index in current.index..<end {
+            delivery?.index = index + 1
+            delegate?.logWatcher(self, didReceive: current.batch.records[index])
+            guard generation == token, !drainingAbort, delivery?.batch.id == id else { return }
+        }
+        if end == current.batch.records.count {
+            delivery = nil
+            acknowledge(id, generation: token)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.runScheduledDelivery { [weak self] in self?.deliverTurn(id, generation: token) }
+            }
+        }
+    }
+
+    private func acknowledge(_ id: UUID, generation token: UUID) {
+        reader.queue.async { [reader] in reader.acknowledge(id, generation: token) }
+    }
+
+    private func runScheduledDelivery(_ action: @escaping @MainActor () -> Void) {
+        #if DEBUG
+        if let holdDeliveryForTest {
+            holdDeliveryForTest(action)
+            return
+        }
+        #endif
+        action()
+    }
+
+    /// Freeze ordinary delivery, preserve its unconsumed suffix, then drain the
+    /// same reader through the abort EOF while the caller still owns the abort.
+    @discardableResult
+    func readPendingLines() -> DrainOutcome {
+        guard let token = generation else { return .invalidated }
+        drainingAbort = true
+        #if DEBUG
+        beforeAbortJoinForTest?()
+        #endif
+        let (preparation, readyID) = reader.queue.sync {
+            let outcome = reader.prepareAbort()
+            return (outcome, reader.pendingBatchID)
+        }
+        guard preparation == .drained else {
+            if preparation == .invalidated { endAbort() }
+            return preparation
+        }
+
+        let current = delivery
+        delivery = nil
+        if let current, current.batch.id == readyID {
+            guard applyAbortBatch(current.batch, startingAt: current.index, generation: token) else {
+                return .invalidated
+            }
+        } else if let readyID, let batch = mailbox.take(readyID) {
+            guard applyAbortBatch(batch, startingAt: 0, generation: token) else { return .invalidated }
+        }
+
+        while generation == token {
+            switch reader.queue.sync(execute: { reader.nextAbortBatch() }) {
+            case .failure:
+                return .retry
+            case .finished:
+                endAbort()
+                return .drained
+            case .invalidated:
+                endAbort()
+                return .invalidated
+            case .batch(let batch):
+                guard applyAbortBatch(batch, startingAt: 0, generation: token) else { return .invalidated }
+            }
+        }
+        return .invalidated
+    }
+
+    private func applyAbortBatch(_ batch: Batch, startingAt index: Int, generation token: UUID) -> Bool {
+        for record in batch.records[index...] {
+            delegate?.logWatcher(self, didReceive: record)
+            guard generation == token else { return false }
+        }
+        reader.queue.sync { reader.acknowledge(batch.id, generation: token) }
+        return true
+    }
+
+    private func endAbort() {
+        mailbox.clear()
+        delivery = nil
+        drainingAbort = false
+        reader.queue.async { [reader] in reader.endAbortDrain() }
+    }
+
+    func deferAbortDrain() {
+        guard generation != nil else { return }
+        // Stop callbacks now. The reader freezes or retains the EOF on its queue.
+        drainingAbort = false
+        abandonedDrain = true
+        delivery = nil
+        reader.queue.sync { reader.deferAbortDrain() }
+    }
+
+    func captureAppLaunchBoundary() {
+        guard abandonedDrain else { return }
+        abandonedDrain = reader.queue.sync { reader.captureAppLaunchBoundary() }
+    }
+
+    #if DEBUG
+    var readOffset: UInt64 { reader.queue.sync { reader.readOffset } }
+
+    func requestDrainForTest() {
+        reader.queue.async { [reader] in reader.handleSignal() }
+    }
+    #endif
+
+    deinit {
+        reader.queue.async { [reader] in reader.stop() }
+    }
+}
+
+private final class WatcherMailbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var batch: LogWatcher.Batch?
+    private var invalidBatchID: UUID?
+
+    func stage(_ result: LogWatcher.Batch) {
+        lock.withLock {
+            precondition(batch == nil)
+            invalidBatchID = nil
+            batch = result
+        }
+    }
+
+    func take(_ id: UUID) -> LogWatcher.Batch? {
+        lock.withLock {
+            guard batch?.id == id else { return nil }
+            defer { batch = nil }
+            return batch
+        }
+    }
+
+    func invalidate(_ id: UUID) {
+        lock.withLock {
+            if batch?.id == id { batch = nil }
+            invalidBatchID = id
+        }
+    }
+
+    func isInvalid(_ id: UUID) -> Bool {
+        lock.withLock { invalidBatchID == id }
+    }
+
+    func clear() {
+        lock.withLock {
+            batch = nil
+            invalidBatchID = nil
+        }
+    }
+}
+
+// File state is confined to the utility queue. The mailbox owns its own lock.
+private final class WatcherReader: @unchecked Sendable {
+    enum AbortBatch {
+        case batch(LogWatcher.Batch)
+        case finished
+        case invalidated
+        case failure
+    }
+
+    private struct PendingRead {
+        let id: UUID
+        let end: UInt64
+        let framer: LogFileReader.Framer
+        let snapshot: LogFileReader.Snapshot
+        let epoch: UUID
+    }
+
+    let queue = DispatchQueue(label: "SyncTray.LogWatcher", qos: .utility)
+    private let parser = LogParser()
+    private var logPath = ""
+    private var generation: UUID?
+    private var mailbox: WatcherMailbox?
+    private var onReady: (@Sendable (UUID) -> Void)?
+    private var onRecovery: (@Sendable (String, UInt64?) -> Void)?
+    private var pendingRead: PendingRead?
+    var pendingBatchID: UUID? { pendingRead?.id }
+    private var recoveredStartup = false
     private var reader: LogFileReader?
     private var observed: LogFileReader.Snapshot?
+    private var epoch = UUID()
     private var source: DispatchSourceFileSystemObject?
     private var pollTimer: DispatchSourceTimer?
     private var framer: LogFileReader.Framer?
@@ -33,66 +314,64 @@ final class LogWatcher {
     private var isActivelySyncing = false
 
     private let observeFileEvents: Bool
-    private let recordRead: (UInt64, Int) throws -> Void
-    private let didCancelSource: (Int32) -> Void
+    private let observeFramedRecords: Bool
+    private let recordRead: @Sendable (UInt64, Int) throws -> Void
+    private let didCancelSource: @Sendable (Int32) -> Void
 
-    init(
-        logPath: String, observeFileEvents: Bool = true,
-        recordRead: @escaping (UInt64, Int) throws -> Void = { _, _ in },
-        didCancelSource: @escaping (Int32) -> Void = { _ in }
-    ) {
-        self.logPath = logPath
+    init(observeFileEvents: Bool, recordRead: @escaping @Sendable (UInt64, Int) throws -> Void,
+         didCancelSource: @escaping @Sendable (Int32) -> Void, observeFramedRecords: Bool) {
         self.observeFileEvents = observeFileEvents
         self.recordRead = recordRead
         self.didCancelSource = didCancelSource
+        self.observeFramedRecords = observeFramedRecords
     }
 
-    func updateLogPath(_ path: String) {
+    func start(path: String, generation: UUID, mailbox: WatcherMailbox,
+               onReady: @escaping @Sendable (UUID) -> Void, onRecovery: @escaping @Sendable (String, UInt64?) -> Void) {
         logPath = path
-        startWatching()
-    }
-
-    func startWatching() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        stopWatching()
-
+        self.generation = generation
+        self.mailbox = mailbox
+        self.onReady = onReady
+        self.onRecovery = onRecovery
         let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: logPath) {
             let directory = (logPath as NSString).deletingLastPathComponent
             try? fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true,
                                              attributes: [.posixPermissions: 0o700])
-            fileManager.createFile(atPath: logPath, contents: nil)
+            _ = fileManager.createFile(atPath: logPath, contents: nil)
         }
-
-        let token = generation
-        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.setEventHandler { [weak self] in
-            guard let self, self.generation == token else { return }
-            self.scheduleDrain(fromPoll: true)
+            guard let self, self.generation == generation else { return }
+            self.handleSignal(fromPoll: true)
         }
         pollTimer = timer
         schedulePoll()
         timer.resume()
 
-        // Initial context still arrives synchronously, before SyncManager registers
-        // this watcher. The asynchronous catch-up delivers only later complete rows.
+        // Open the descriptor and capture EOF before an app writer can append.
+        // The queue reads and frames the bounded historical window later.
         do {
             startupSnapshot = try openReader()
-            deliver(try readStartupContext())
             scheduleDrain()
         } catch {
             recover(reason: "read_error")
         }
     }
 
-    func stopWatching() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        generation = UUID()
+    func stop() {
+        generation = nil
         pollTimer?.cancel()
         pollTimer = nil
         closeReader()
+        mailbox?.clear()
+        mailbox = nil
+        onReady = nil
+        onRecovery = nil
+        pendingRead = nil
         observed = nil
         startupSnapshot = nil
+        recoveredStartup = false
         abortSnapshot = nil
         isDrainingAbort = false
         discardAbortedRecords = false
@@ -104,7 +383,6 @@ final class LogWatcher {
     }
 
     func setActivelySyncing(_ active: Bool) {
-        dispatchPrecondition(condition: .onQueue(.main))
         guard isActivelySyncing != active else { return }
         isActivelySyncing = active
         schedulePoll()
@@ -128,6 +406,7 @@ final class LogWatcher {
         if let previous = observed, previous.device == snapshot.device && previous.inode == snapshot.inode {
             if snapshot.size < previous.size { resetFraming(reader) }
         } else {
+            epoch = UUID()
             if discardAbortedRecords {
                 abortSnapshot = nil
                 hasAppLaunchBoundary = false
@@ -144,11 +423,11 @@ final class LogWatcher {
         if observeFileEvents {
             let token = generation
             let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: reader.descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: .main
+                fileDescriptor: reader.descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: queue
             )
             source.setEventHandler { [weak self, weak reader] in
                 guard let self, let reader, self.generation == token, self.reader === reader else { return }
-                self.scheduleDrain()
+                self.handleSignal()
             }
             let descriptor = reader.descriptor
             let cancelled = didCancelSource
@@ -160,6 +439,20 @@ final class LogWatcher {
             source.resume()
         }
         return snapshot
+    }
+
+    func handleSignal(fromPoll: Bool = false) {
+        guard let pendingRead else {
+            scheduleDrain(fromPoll: fromPoll)
+            return
+        }
+        guard !isDrainingAbort, !retryScheduled, pendingRead.epoch == epoch else { return }
+        // A replacement or observable shrink retires the staged result. Wait
+        // for main to drop/acknowledge that result before staging its successor.
+        _ = try? observe()
+        if pendingRead.epoch != epoch {
+            mailbox?.invalidate(pendingRead.id)
+        }
     }
 
     private func readStartupContext() throws -> [String] {
@@ -179,6 +472,7 @@ final class LogWatcher {
     }
 
     private func resetFraming(_ reader: LogFileReader) {
+        epoch = UUID()
         startupSnapshot = nil
         if discardAbortedRecords {
             abortSnapshot = nil
@@ -197,7 +491,7 @@ final class LogWatcher {
         guard reader.stillAtPath(logPath, snapshot: previous) else {
             closeReader()
             let replacement = try openReader(readReplacementBoundary: true)
-            TelemetryService.shared.recordLogWatcherRecovery(reason: "file_replaced", profileName: profileName)
+            onRecovery?("file_replaced", nil)
             return replacement
         }
         let snapshot = try reader.snapshot()
@@ -210,9 +504,9 @@ final class LogWatcher {
         closeReader()
         guard !retryScheduled else { return }
         retryScheduled = true
-        TelemetryService.shared.recordLogWatcherRecovery(reason: reason, profileName: profileName)
+        onRecovery?(reason, nil)
         let token = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, self.generation == token else { return }
             self.retryScheduled = false
             self.scheduleDrain()
@@ -220,102 +514,129 @@ final class LogWatcher {
     }
 
     private func scheduleDrain(fromPoll: Bool = false) {
-        guard !drainScheduled, !retryScheduled, !isDrainingAbort else { return }
+        guard generation != nil, !drainScheduled, !retryScheduled, !isDrainingAbort, pendingRead == nil else { return }
         drainScheduled = true
         let token = generation
-        DispatchQueue.main.async { [weak self] in
+        queue.async { [weak self] in
             guard let self, self.generation == token else { return }
             self.drainScheduled = false
             // A synchronous abort drain may have entered recovery since scheduling this turn.
-            guard !self.retryScheduled, !self.isDrainingAbort else { return }
-            self.readTurn(token: token, fromPoll: fromPoll)
+            guard !self.retryScheduled, !self.isDrainingAbort, self.pendingRead == nil else { return }
+            self.readTurn(fromPoll: fromPoll)
         }
     }
 
-    private func readTurn(token: UUID, fromPoll: Bool) {
+    private func readTurn(fromPoll: Bool) {
         do {
             let snapshot = try observe()
             if discardAbortedRecords {
                 try discardAbortBoundary(in: snapshot)
-                if cursor < snapshot.size { scheduleDrain() }
-                return
-            }
-            if startupSnapshot != nil {
-                // The manager is registered now. Recover only framing, never deliver
-                // historical complete records as live events.
-                _ = try readStartupContext()
                 scheduleDrain()
                 return
             }
+            if startupSnapshot != nil {
+                let history = try readStartupContext()
+                if observeFramedRecords, !recoveredStartup, !history.isEmpty, let framer {
+                    stage(records: history.map { LogWatcher.Record(line: $0, event: nil) },
+                          end: cursor, framing: framer, snapshot: snapshot)
+                } else {
+                    scheduleDrain()
+                }
+                return
+            }
             if fromPoll && pendingEOF == nil && cursor < snapshot.size {
-                TelemetryService.shared.recordLogWatcherRecovery(
-                    reason: "missed_bytes", profileName: profileName, missedBytes: snapshot.size - cursor
-                )
+                onRecovery?("missed_bytes", snapshot.size - cursor)
             }
             let end = pendingEOF ?? snapshot.size
+            guard cursor < end else {
+                pendingEOF = nil
+                return
+            }
             pendingEOF = end
-            try readBatch(to: end)
-            guard generation == token else { return }
-            if cursor >= end { pendingEOF = nil }
-            if cursor < snapshot.size { scheduleDrain() }
+            if let batch = try readBatch(to: end, snapshot: snapshot) {
+                mailbox?.stage(batch)
+                onReady?(batch.id)
+            } else {
+                scheduleDrain()
+            }
         } catch {
+            if startupSnapshot != nil { recoveredStartup = true }
             recover(reason: fromPoll ? "polling_error" : "read_error")
         }
     }
 
-    /// Drain a fixed EOF synchronously while SyncManager owns the abort.
-    /// An I/O failure keeps ordinary delivery blocked until the boundary is resolved.
-    @discardableResult
-    func readPendingLines() -> DrainOutcome {
-        dispatchPrecondition(condition: .onQueue(.main))
-        guard pollTimer != nil else { return .invalidated }
+    func acknowledge(_ id: UUID, generation token: UUID) {
+        guard generation == token, let pendingRead, pendingRead.id == id else { return }
+        if pendingRead.epoch == epoch {
+            cursor = pendingRead.end
+            framer = pendingRead.framer
+        }
+        self.pendingRead = nil
+        if let pendingEOF, cursor >= pendingEOF { self.pendingEOF = nil }
+        // Observe again even without a new source edge, including after a
+        // filtered batch or when data arrived while main applied this batch.
+        scheduleDrain()
+    }
+
+    func prepareAbort() -> LogWatcher.DrainOutcome {
+        guard generation != nil else { return .invalidated }
         isDrainingAbort = true
-        let token = generation
         do {
             let snapshot = try observe()
             if discardAbortedRecords { try discardAbortBoundary(in: snapshot) }
             let boundary = abortSnapshot ?? snapshot
             abortSnapshot = boundary
-            if snapshot.device != boundary.device || snapshot.inode != boundary.inode || snapshot.size < boundary.size {
-                // The old snapshot can no longer be drained. Seek past the current
-                // contents so they cannot later be delivered under a new run.
+            let pendingMatches = pendingRead.map {
+                sameFile($0.snapshot, boundary) && $0.epoch == epoch && $0.end <= boundary.size
+            } ?? true
+            guard sameFile(snapshot, boundary), snapshot.size >= boundary.size, pendingMatches else {
+                pendingRead = nil
+                mailbox?.clear()
                 if let reader { try skipContents(through: snapshot.size, reader: reader) }
-                SyncTraySettings.debugLog("Abort log drain invalidated for \(profileName)")
-                endAbortDrain()
                 return .invalidated
             }
             _ = try readStartupContext()
-            while generation == token && cursor < boundary.size {
-                try readBatch(to: boundary.size)
-            }
-            guard generation == token else { return .invalidated }
-            endAbortDrain()
             return .drained
         } catch {
             closeReader()
-            TelemetryService.shared.recordLogWatcherRecovery(reason: "read_error", profileName: profileName)
+            onRecovery?("read_error", nil)
             return .retry
         }
     }
 
-    /// Resume ordinary polling after abort recovery times out or is cancelled.
-    /// The first readable snapshot must resolve the old boundary before delivery.
+    func nextAbortBatch() -> AbortBatch {
+        guard let boundary = abortSnapshot, cursor < boundary.size else { return .finished }
+        do {
+            let snapshot = try observe()
+            guard sameFile(snapshot, boundary), snapshot.size >= boundary.size else {
+                if let reader { try skipContents(through: snapshot.size, reader: reader) }
+                return .invalidated
+            }
+            guard let batch = try readBatch(to: boundary.size, snapshot: snapshot) else {
+                return .failure
+            }
+            return .batch(batch)
+        } catch {
+            closeReader()
+            onRecovery?("read_error", nil)
+            return .failure
+        }
+    }
+
     func deferAbortDrain() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        guard pollTimer != nil else { return }
+        guard generation != nil else { return }
         if !isDrainingAbort && !discardAbortedRecords {
             abortSnapshot = try? observe()
         }
+        pendingRead = nil
+        mailbox?.clear()
         isDrainingAbort = false
         discardAbortedRecords = true
         recover(reason: "read_error")
     }
 
-    /// Establish the boundary immediately before an app-driven writer starts.
-    /// An empty file gives a writer recreating the log an inode the watcher can recognize.
-    func captureAppLaunchBoundary() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        guard discardAbortedRecords else { return }
+    func captureAppLaunchBoundary() -> Bool {
+        guard discardAbortedRecords else { return false }
         var info = stat()
         if fstatat(AT_FDCWD, logPath, &info, 0) != 0 && errno == ENOENT {
             let directory = (logPath as NSString).deletingLastPathComponent
@@ -325,7 +646,7 @@ final class LogWatcher {
             if fd >= 0 { close(fd) }
         }
         guard fstatat(AT_FDCWD, logPath, &info, 0) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
-            return
+            return true
         }
         let snapshot = LogFileReader.Snapshot(size: UInt64(info.st_size), device: info.st_dev, inode: info.st_ino)
         closeReader()
@@ -341,6 +662,7 @@ final class LogWatcher {
             abortSnapshot = snapshot
             hasAppLaunchBoundary = true
         }
+        return true
     }
 
     private func discardAbortBoundary(in snapshot: LogFileReader.Snapshot) throws {
@@ -366,44 +688,80 @@ final class LogWatcher {
         framer = reader.makeFramer(skipsFragment: skipsFragment)
     }
 
-    private func endAbortDrain() {
+    func endAbortDrain() {
         abortSnapshot = nil
         pendingEOF = nil
         isDrainingAbort = false
         scheduleDrain()
     }
 
-    private func readBatch(to end: UInt64) throws {
-        guard cursor < end, let reader, var framing = framer else { return }
+    private func sameFile(_ lhs: LogFileReader.Snapshot, _ rhs: LogFileReader.Snapshot) -> Bool {
+        lhs.device == rhs.device && lhs.inode == rhs.inode
+    }
+
+    private func readBatch(to end: UInt64, snapshot: LogFileReader.Snapshot) throws -> LogWatcher.Batch? {
+        guard cursor < end, let reader, var framing = framer else { return nil }
         let count = Int(min(end - cursor, UInt64(LogFileReader.chunkSize)))
         let bytes = try reader.read(at: cursor, count: count)
-        cursor += UInt64(count)
-        framer = nil
-        let lines = frame(bytes, using: &framing)
-        framer = framing
-        deliver(lines)
+        var records: [LogWatcher.Record] = []
+        framing.consume(bytes) { line in
+            guard let line = clean(line) else { return }
+            let event = parser.parse(line: line)
+            guard event != nil || observeFramedRecords else { return }
+            records.append(LogWatcher.Record(line: observeFramedRecords ? line : "", event: event))
+        }
+        let afterRead = try reader.snapshot()
+        if !reader.stillAtPath(logPath, snapshot: snapshot) || afterRead.size < snapshot.size {
+            _ = try observe()
+            return nil
+        }
+        let id = UUID()
+        pendingRead = PendingRead(id: id, end: cursor + UInt64(count), framer: framing, snapshot: snapshot, epoch: epoch)
+        return LogWatcher.Batch(id: id, records: records)
+    }
+
+    private func stage(records: [LogWatcher.Record], end: UInt64, framing: LogFileReader.Framer,
+                       snapshot: LogFileReader.Snapshot) {
+        let id = UUID()
+        pendingRead = PendingRead(id: id, end: end, framer: framing, snapshot: snapshot, epoch: epoch)
+        mailbox?.stage(LogWatcher.Batch(id: id, records: records))
+        onReady?(id)
     }
 
     private func frame(_ data: Data, using framing: inout LogFileReader.Framer) -> [String] {
         var lines: [String] = []
         framing.consume(data) { line in
-            let withoutCR = line.last == "\r" ? String(line.dropLast()) : line
-            let trimmed = withoutCR.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty { lines.append(trimmed) }
+            if let line = clean(line) { lines.append(line) }
         }
         return lines
     }
 
-    private func deliver(_ lines: [String]) {
-        if !lines.isEmpty { delegate?.logWatcher(self, didReceiveNewLines: lines) }
+    private func clean(_ line: String) -> String? {
+        let withoutCR = line.last == "\r" ? String(line.dropLast()) : line
+        let trimmed = withoutCR.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     #if DEBUG
     var readOffset: UInt64 { cursor }
     #endif
-
-    deinit {
-        pollTimer?.cancel()
-        source?.cancel()
-    }
 }
+
+
+#if DEBUG
+/// Shared fixture state accessed by main-actor assertions and utility-queue read hooks.
+final class WatcherTestState<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func withValue<Result>(_ update: (inout Value) throws -> Result) rethrows -> Result {
+        try lock.withLock { try update(&value) }
+    }
+
+    var snapshot: Value { lock.withLock { value } }
+}
+#endif
